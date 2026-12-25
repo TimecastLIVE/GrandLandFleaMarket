@@ -1570,6 +1570,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             // Never undercut your own listing — match your own unit price!
             chosenUnit = lowestOwnUnit;
             reason = "Matching your listing (" + formatMoney(lowestOwnUnit) + "/ea)";
+        } else if (getCustomXpBottleAmount(stack) > 0) {
+            // Priority 2a-xp: Player-made /xpbottle scaled from live /shop EXPERIENCE_BOTTLE price (avg 7 XP/bottle)!
+            int storedXp = getCustomXpBottleAmount(stack);
+            double vanillaBottleBuy = getShopUnitBuyPrice(p, new ItemStack(Material.EXPERIENCE_BOTTLE));
+            double xpUnitPrice = vanillaBottleBuy > 0.0 ? (vanillaBottleBuy / 7.0) : 2.0;
+            chosenUnit = storedXp * xpUnitPrice * (1.0 - (shopDiscountPercent / 100.0));
+            reason = String.format(Locale.US, "%,d XP (%s below /shop XP)", storedXp, formatPercent(shopDiscountPercent));
         } else if (stack.getType() == Material.ENCHANTED_BOOK) {
             // Priority 2a: Multi-Enchantment Book Math
             double bookVal = calculateEnchantedBookValue(stack);
@@ -1737,8 +1744,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return 100;
     }
 
+    @SuppressWarnings("deprecation")
+    private static int getCustomXpBottleAmount(ItemStack item) {
+        if (item == null || item.getType() != Material.EXPERIENCE_BOTTLE || !item.hasItemMeta()) return 0;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return 0;
+        NamespacedKey key = new NamespacedKey("grandlandxpbottle", "xp_amount");
+        Integer amt = meta.getPersistentDataContainer().get(key, PersistentDataType.INTEGER);
+        return amt != null && amt > 0 ? amt : 0;
+    }
+
     private static String itemSignature(ItemStack item) {
         StringBuilder sb = new StringBuilder(item.getType().name());
+        int customXp = getCustomXpBottleAmount(item);
+        if (customXp > 0) {
+            sb.append("|XP:").append(customXp);
+        }
         ItemMeta meta = item.getItemMeta();
         if (meta != null) {
             if (meta.hasDisplayName()) {
