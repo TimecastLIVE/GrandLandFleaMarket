@@ -538,7 +538,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private void openMarketGui(Player p, GuiState state) {
         List<Listing> filtered = getFilteredListings(p, state);
-        List<List<Listing>> groups = buildDisplayGroups(filtered, state.myListingsOnly);
+        boolean catalogMode = !state.myListingsOnly && state.itemFilterSig.isEmpty();
+        List<List<Listing>> groups = buildDisplayGroups(filtered, state.myListingsOnly, catalogMode);
         int totalPages = Math.max(1, (int) Math.ceil((double) groups.size() / PAGE_SIZE));
         if (state.page >= totalPages) state.page = totalPages - 1;
         if (state.page < 0) state.page = 0;
@@ -546,6 +547,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         String title;
         if (state.myListingsOnly) {
             title = color("&6My Flea Listings &8(" + (state.page + 1) + "/" + totalPages + ")");
+        } else if (!state.itemFilterSig.isEmpty()) {
+            title = color("&6Offers: &e" + truncate(state.itemFilterLabel, 13) + " &8(" + (state.page + 1) + "/" + totalPages + ")");
         } else if (state.searchQuery != null && !state.searchQuery.isEmpty()) {
             title = color("&6Flea: &e" + truncate(state.searchQuery, 14) + " &8(" + (state.page + 1) + "/" + totalPages + ")");
         } else if (state.sellerFilter != null && !state.sellerFilter.isEmpty()) {
@@ -563,10 +566,17 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         for (int i = start; i < end; i++) {
             List<Listing> group = groups.get(i);
             int slot = i - start;
-            List<Long> ids = new ArrayList<>(group.size());
-            for (Listing gl : group) ids.add(gl.id);
-            holder.slotToListingIds.put(slot, ids);
-            gui.setItem(slot, buildGroupedListingDisplayItem(group, p));
+            if (catalogMode && group.size() > 1) {
+                String sig = itemSignature(group.get(0).item);
+                holder.slotToCatalogSig.put(slot, sig);
+                holder.slotToCatalogLabel.put(slot, friendlyItemName(group.get(0).item));
+                gui.setItem(slot, buildCatalogSummaryItem(group));
+            } else {
+                List<Long> ids = new ArrayList<>(group.size());
+                for (Listing gl : group) ids.add(gl.id);
+                holder.slotToListingIds.put(slot, ids);
+                gui.setItem(slot, buildGroupedListingDisplayItem(group, p));
+            }
         }
 
         // Control Bar (Row 6: slots 45..53)
@@ -616,9 +626,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             pickupCount > 0 ? "&aPickup Box (" + pickupCount + " items!)" : "&7Pickup Box (Empty)",
             Collections.singletonList("&7Click to collect returned/cancelled items")));
 
-        gui.setItem(52, makeButton(Material.BARRIER,
-            "&cClear All Filters",
-            Collections.singletonList("&7Reset search, category & seller filters")));
+        if (!state.itemFilterSig.isEmpty()) {
+            gui.setItem(52, makeButton(Material.OAK_DOOR,
+                "&e← Back to All Items",
+                Collections.singletonList("&7Return to the main Flea Market catalog")));
+        } else {
+            gui.setItem(52, makeButton(Material.BARRIER,
+                "&cClear All Filters",
+                Collections.singletonList("&7Reset search, category & seller filters")));
+        }
 
         gui.setItem(53, makeButton(state.page + 1 < totalPages ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
             state.page + 1 < totalPages ? "&eNext Page →" : "&8Last Page",
@@ -641,6 +657,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
 
             if (!sellerQ.isEmpty() && !l.sellerName.toLowerCase(Locale.ROOT).contains(sellerQ)) continue;
+            if (!state.itemFilterSig.isEmpty() && !state.itemFilterSig.equals(itemSignature(l.item))) continue;
             if (state.category != Category.ALL && categorize(l.item) != state.category) continue;
             if (!q.isEmpty() && !matchesSearch(l, q)) continue;
 
@@ -683,7 +700,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return false;
     }
 
-    private List<List<Listing>> buildDisplayGroups(List<Listing> sorted, boolean myListingsOnly) {
+    private List<List<Listing>> buildDisplayGroups(List<Listing> sorted, boolean myListingsOnly, boolean catalogMode) {
         List<List<Listing>> out = new ArrayList<>();
         if (myListingsOnly) {
             for (Listing l : sorted) {
@@ -691,7 +708,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
             return out;
         }
-        // Group identical items with the exact same stack size & price (FIFO queue inside each group!)
+        if (catalogMode) {
+            // Catalog View: stack ALL offers of the same item type into 1 clean slot!
+            Map<String, List<Listing>> bySig = new LinkedHashMap<>();
+            for (Listing l : sorted) {
+                bySig.computeIfAbsent(itemSignature(l.item), k -> new ArrayList<>()).add(l);
+            }
+            out.addAll(bySig.values());
+            return out;
+        }
+        // Item Offers Drill-Down View: stack identical (qty + price) offers into 1 FIFO slot!
         Map<String, List<Listing>> byKey = new LinkedHashMap<>();
         for (Listing l : sorted) {
             String key = itemSignature(l.item) + "|Q:" + l.item.getAmount() + "|P:" + round2(l.price);
@@ -702,6 +728,45 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             out.add(grp);
         }
         return out;
+    }
+
+    private ItemStack buildCatalogSummaryItem(List<Listing> group) {
+        Listing cheapest = group.get(0);
+        double minUnit = Double.MAX_VALUE;
+        double maxUnit = 0.0;
+        int totalItems = 0;
+        Set<UUID> uniqueSellers = new java.util.HashSet<>();
+        for (Listing gl : group) {
+            double u = gl.price / Math.max(1, gl.item.getAmount());
+            if (u < minUnit) {
+                minUnit = u;
+                cheapest = gl;
+            }
+            if (u > maxUnit) maxUnit = u;
+            totalItems += gl.item.getAmount();
+            uniqueSellers.add(gl.seller);
+        }
+
+        ItemStack display = cheapest.item.clone();
+        display.setAmount(1);
+        ItemMeta meta = display.getItemMeta();
+        if (meta != null) {
+            List<String> lore = meta.hasLore() && meta.getLore() != null
+                ? new ArrayList<>(meta.getLore())
+                : new ArrayList<>();
+            lore.add(color("&8&m------------------------"));
+            lore.add(color("&7Lowest Price: &a&l" + formatMoney(minUnit) + "/ea"
+                + (cheapest.item.getAmount() > 1 ? (" &8(" + formatMoney(cheapest.price) + " for " + cheapest.item.getAmount() + ")") : "")));
+            if (maxUnit > minUnit + 0.005) {
+                lore.add(color("&7Price Range: &e" + formatMoney(minUnit) + " &7– &e" + formatMoney(maxUnit) + "/ea"));
+            }
+            lore.add(color("&7Available: &b&l" + group.size() + " offers &8(" + totalItems + " total items, "
+                + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
+            lore.add(color("&eClick to Browse All Offers →"));
+            meta.setLore(lore);
+            display.setItemMeta(meta);
+        }
+        return display;
     }
 
     private ItemStack buildGroupedListingDisplayItem(List<Listing> group, Player viewer) {
@@ -816,10 +881,28 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
         if (slot == 52) {
-            openMarketGui(p, new GuiState());
+            if (!st.itemFilterSig.isEmpty()) {
+                st.itemFilterSig = "";
+                st.itemFilterLabel = "";
+                st.page = 0;
+                openMarketGui(p, st);
+            } else {
+                openMarketGui(p, new GuiState());
+            }
             return;
         }
         if (slot >= 45) return;
+
+        // Catalog Summary Slot Click -> drill into all offers for this item type!
+        String catalogSig = holder.slotToCatalogSig.get(slot);
+        if (catalogSig != null) {
+            st.itemFilterSig = catalogSig;
+            st.itemFilterLabel = holder.slotToCatalogLabel.getOrDefault(slot, "Item");
+            st.page = 0;
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.15f);
+            openMarketGui(p, st);
+            return;
+        }
 
         // Listing Slot Click (0..44) — picks oldest non-self FIFO listing in the stacked group!
         List<Long> groupIds = holder.slotToListingIds.get(slot);
@@ -1963,6 +2046,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         SortMode sortMode = SortMode.LOWEST_UNIT;
         String searchQuery = "";
         String sellerFilter = "";
+        String itemFilterSig = "";
+        String itemFilterLabel = "";
         boolean myListingsOnly = false;
     }
 
@@ -2020,6 +2105,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private static final class FleaHolder implements InventoryHolder {
         final GuiState state;
         final Map<Integer, List<Long>> slotToListingIds = new HashMap<>();
+        final Map<Integer, String> slotToCatalogSig = new HashMap<>();
+        final Map<Integer, String> slotToCatalogLabel = new HashMap<>();
         Inventory gui;
 
         FleaHolder(GuiState state) {
