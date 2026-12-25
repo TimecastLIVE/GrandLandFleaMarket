@@ -99,9 +99,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private final Map<UUID, TraderProfile> traders = new HashMap<>();
     private final Map<UUID, List<ItemStack>> pickupBoxes = new HashMap<>();
 
-    // Players currently typing a search term or custom batch price in chat
+    // Players currently typing a search term, custom batch price, or custom buy quantity in chat
     private final Map<UUID, GuiState> pendingSearch = new ConcurrentHashMap<>();
     private final Map<UUID, PendingCustomPrice> pendingCustomPrices = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingCustomBuy> pendingCustomBuys = new ConcurrentHashMap<>();
 
     // Short 15-second cache of property ownership (UUID -> hasActiveProperty)
     private final Map<UUID, Long> propCacheTime = new HashMap<>();
@@ -812,7 +813,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     lore.add(color("&7Your Listing &8(Cancel in /flea my)"));
                 }
             } else {
-                lore.add(color(group.size() > 1 ? "&aClick to Buy 1 Offer" : "&aClick to Buy Now"));
+                if (next.item.getAmount() > 1) {
+                    double unit = Math.max(0.01, round2(next.price / next.item.getAmount()));
+                    lore.add(color("&aLeft-Click: &fBuy Full Stack &8(" + next.item.getAmount() + "x)"));
+                    lore.add(color("&aRight-Click: &fBuy 1 Item &8(" + formatMoney(unit) + ")"));
+                    lore.add(color("&aShift+Left-Click: &fBuy Custom Amount"));
+                } else {
+                    lore.add(color(group.size() > 1 ? "&aClick to Buy 1 Offer" : "&aClick to Buy Now"));
+                }
             }
             meta.setLore(lore);
             display.setItemMeta(meta);
@@ -964,44 +972,89 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
-        // Purchase Flow
+        // Purchase Flow (supports Full Stack, Single Item, and Custom Quantity!)
+        int stackAmt = l.item.getAmount();
+        if (stackAmt > 1 && event.isShiftClick() && event.isLeftClick()) {
+            final double unit = Math.max(0.01, round2(l.price / stackAmt));
+            final String itemLabel = friendlyItemName(l.item);
+            pendingCustomBuys.put(p.getUniqueId(), new PendingCustomBuy(listingId, st));
+            Bukkit.getScheduler().runTask(this, () -> {
+                p.closeInventory();
+                p.sendMessage(color("&8[&6Flea Market&8] &eType how many &f" + itemLabel
+                    + " &eto buy &7(1–" + stackAmt + " @ " + formatMoney(unit) + "/ea, or type &fcancel&7):"));
+            });
+            return;
+        }
+        int buyQty = (stackAmt > 1 && event.isRightClick() && !event.isShiftClick()) ? 1 : stackAmt;
+        executePurchase(p, listingId, buyQty, st);
+    }
+
+    private void executePurchase(Player p, long listingId, int requestedQty, GuiState st) {
+        Listing l = listings.get(listingId);
+        if (l == null || l.item.getAmount() <= 0) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cThat listing was just purchased or removed!"));
+            openMarketGui(p, st);
+            return;
+        }
+        if (l.seller.equals(p.getUniqueId())) {
+            p.sendMessage(color("&8[&6Flea Market&8] &eYou can't buy your own listing!"));
+            openMarketGui(p, st);
+            return;
+        }
+
+        int totalQty = l.item.getAmount();
+        int buyQty = Math.max(1, Math.min(totalQty, requestedQty));
+        boolean fullBuy = (buyQty >= totalQty);
+        double charge = fullBuy ? l.price : Math.max(0.01, round2(l.price * ((double) buyQty / totalQty)));
+
         if (p.getInventory().firstEmpty() == -1) {
             p.sendMessage(color("&8[&6Flea Market&8] &cClear at least 1 empty inventory slot before buying!"));
             return;
         }
 
-        if (!economy.has(p, l.price)) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(l.price) + " &cto buy this."));
+        if (!economy.has(p, charge)) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(charge) + " &cto buy " + buyQty + "x."));
             return;
         }
 
-        EconomyResponse withdraw = economy.withdrawPlayer(p, l.price);
+        EconomyResponse withdraw = economy.withdrawPlayer(p, charge);
         if (!withdraw.transactionSuccess()) {
             p.sendMessage(color("&cPayment failed: " + withdraw.errorMessage));
             return;
         }
 
-        double sellerGets = round2(l.price * (1.0 - (saleTaxPercent / 100.0)));
+        double sellerGets = round2(charge * (1.0 - (saleTaxPercent / 100.0)));
         OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
         EconomyResponse deposit = economy.depositPlayer(seller, sellerGets);
         if (!deposit.transactionSuccess()) {
-            economy.depositPlayer(p, l.price);
+            economy.depositPlayer(p, charge);
             p.sendMessage(color("&cTransaction failed — your payment was refunded."));
             return;
         }
 
-        // Remove listing atomically & transfer item
-        listings.remove(listingId);
-        p.getInventory().addItem(l.item.clone());
+        ItemStack boughtItem = l.item.clone();
+        boughtItem.setAmount(buyQty);
+
+        if (fullBuy) {
+            listings.remove(listingId);
+        } else {
+            l.item.setAmount(totalQty - buyQty);
+            l.price = Math.max(0.01, round2(l.price - charge));
+        }
+        p.getInventory().addItem(boughtItem);
 
         TraderProfile prof = getProfile(l.seller);
-        prof.completedSales++;
-        prof.totalVolume = round2(prof.totalVolume + l.price);
+        if (fullBuy) {
+            prof.completedSales++;
+        }
+        prof.totalVolume = round2(prof.totalVolume + charge);
 
         Player onlineSeller = Bukkit.getPlayer(l.seller);
         if (onlineSeller != null && onlineSeller.isOnline()) {
-            onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought your &e"
-                + l.item.getAmount() + "x " + friendlyItemName(l.item) + " &afor &e+" + formatMoney(sellerGets) + "&a!"));
+            onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought &e"
+                + buyQty + "x " + friendlyItemName(boughtItem) + " &afrom your listing for &e+"
+                + formatMoney(sellerGets) + "&a!"
+                + (fullBuy ? "" : (" &7(" + l.item.getAmount() + " left)"))));
             onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
         } else {
             prof.offlineEarned = round2(prof.offlineEarned + sellerGets);
@@ -1010,8 +1063,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         saveData();
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-        p.sendMessage(color("&8[&6Flea Market&8] &aBought &e" + l.item.getAmount() + "x " + friendlyItemName(l.item)
-            + " &afrom &e" + l.sellerName + " &afor &e" + formatMoney(l.price) + "&a!"));
+        p.sendMessage(color("&8[&6Flea Market&8] &aBought &e" + buyQty + "x " + friendlyItemName(boughtItem)
+            + " &afrom &e" + l.sellerName + " &afor &e" + formatMoney(charge) + "&a!"));
         openMarketGui(p, st);
     }
 
@@ -1484,6 +1537,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player p = event.getPlayer();
         pendingSearch.remove(p.getUniqueId());
+        pendingCustomBuys.remove(p.getUniqueId());
         PendingCustomPrice pend = pendingCustomPrices.remove(p.getUniqueId());
         if (pend != null) {
             for (ReviewEntry e : pend.entries) {
@@ -1819,6 +1873,31 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
             }
             Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, custom.entries));
+            return;
+        }
+
+        PendingCustomBuy customBuy = pendingCustomBuys.remove(p.getUniqueId());
+        if (customBuy != null) {
+            event.setCancelled(true);
+            String msg = event.getMessage().trim();
+            if (msg.equalsIgnoreCase("cancel")) {
+                Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, customBuy.returnState));
+                return;
+            }
+            int parsedQty = -1;
+            try {
+                parsedQty = Integer.parseInt(msg.replace(",", ""));
+            } catch (NumberFormatException ignored) {
+            }
+            final int qty = parsedQty;
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (qty <= 0) {
+                    p.sendMessage(color("&8[&6Flea Market&8] &cEnter a valid positive whole number!"));
+                    openMarketGui(p, customBuy.returnState);
+                } else {
+                    executePurchase(p, customBuy.listingId, qty, customBuy.returnState);
+                }
+            });
             return;
         }
 
@@ -2189,12 +2268,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private static final class PendingCustomBuy {
+        final long listingId;
+        final GuiState returnState;
+
+        PendingCustomBuy(long listingId, GuiState returnState) {
+            this.listingId = listingId;
+            this.returnState = returnState;
+        }
+    }
+
     private static final class Listing {
         final long id;
         final UUID seller;
         final String sellerName;
         final ItemStack item;
-        final double price;
+        double price;
         final long createdAtMs;
 
         Listing(long id, UUID seller, String sellerName, ItemStack item, double price, long createdAtMs) {
