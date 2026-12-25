@@ -23,3 +23,58 @@ slots:
   sales-per-rep: 5
   bonus-slots-per-rep: 2
   max-slots: 50
+
+# WoW Auctionator-style Bulk Sell Auto-Pricing (/flea sell)
+auto-price:
+  # When undercutting another player's lowest /flea listing: lower by this % (at least min-undercut)
+  undercut-percent: 1.0
+  min-undercut: 1.0
+  # When no other /flea listing exists: price this % below live /shop buy price
+  shop-discount-percent: 10.0
+  # Anti-self-scam safety floor: never auto-price below /shop sell value (after Flea tax!)
+  respect-shop-sell-floor: true
+  # Enchantment level scaling: base * (level-multiplier ^ (level - 1))
+  enchant-level-multiplier: 1.65
+  # Base prices for Level 1 enchantments (used for Enchanted Books & Enchanted Gear)
+  enchant-values:
+    MENDING: 4000
+    WIND_BURST: 2500
+    SWIFT_SNEAK: 2000
+    SILK_TOUCH: 1500
+    SOUL_SPEED: 1500
+    BREACH: 1500
+    FORTUNE: 1200
+    LOOTING: 1200
+    INFINITY: 1200
+    DENSITY: 1200
+    RIPTIDE: 1100
+    UNBREAKING: 1000
+    CHANNELING: 1000
+    SHARPNESS: 900
+    PROTECTION: 900
+    FEATHER_FALLING: 900
+    LOYALTY: 900
+    EFFICIENCY: 800
+    POWER: 800
+    DEPTH_STRIDER: 800
+    IMPALING: 800
+    MULTISHOT: 800
+    SWEEPING_EDGE: 800
+    FIRE_ASPECT: 800
+    FLAME: 700
+    RESPIRATION: 700
+    THORNS: 700
+    QUICK_CHARGE: 700
+    AQUA_AFFINITY: 600
+    PIERCING: 600
+    SMITE: 600
+    FROST_WALKER: 600
+    LUCK_OF_THE_SEA: 600
+    LURE: 600
+    PUNCH: 500
+    KNOCKBACK: 400
+    FIRE_PROTECTION: 450
+    BLAST_PROTECTION: 450
+    PROJECTILE_PROTECTION: 450
+    BANE_OF_ARTHROPODS: 250
+    DEFAULT: 500
