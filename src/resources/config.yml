@@ -17,12 +17,12 @@ max-price: 100000000.0
 listing-fee-percent: 0.0
 sale-tax-percent: 5.0
 
-# Tarkov-style Trader Rep & Listing Slot Scaling
+# Tarkov-style Trader Rep & Unlimited Listing Slots (as long as you own an active land claim!)
 slots:
-  base-slots: 5
+  base-slots: 999999
   sales-per-rep: 5
-  bonus-slots-per-rep: 2
-  max-slots: 50
+  bonus-slots-per-rep: 0
+  max-slots: 999999
 
 # WoW Auctionator-style Bulk Sell Auto-Pricing (/flea sell)
 auto-price:
