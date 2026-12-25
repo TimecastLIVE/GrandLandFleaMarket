@@ -923,7 +923,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&a3. &7Smart math for &dMulti-Enchant Books &7& Gear",
                 "&6Safety Floor: &7Never auto-prices below &e/sellgui&7!"
             )));
-        gui.setItem(53, makeButton(Material.LIME_WOOL, "&a&lCalculate Auto-Prices →",
+        gui.setItem(51, makeButton(Material.GOLD_BLOCK, "&e&lCalculate Auto-Prices →",
             Arrays.asList(
                 "&7Scans all items above and opens",
                 "&7the Price Review screen where you can",
@@ -985,9 +985,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             sumLore.add("&eNote: Only first " + avail + " priced items fit in your slots;");
             sumLore.add("&7extra items will be safely returned to you.");
         }
-        gui.setItem(49, makeButton(Material.GOLD_INGOT, "&6Batch Summary", sumLore));
+        gui.setItem(49, makeButton(Material.PAPER, "&6Batch Summary", sumLore));
 
-        gui.setItem(53, makeButton(readyCount > 0 ? Material.LIME_WOOL : Material.RED_WOOL,
+        gui.setItem(53, makeButton(readyCount > 0 ? Material.EMERALD_BLOCK : Material.RED_WOOL,
             readyCount > 0 ? "&a&l✔ Confirm & List " + readyCount + " Item(s)" : "&cNo Priced Items Ready",
             readyCount > 0
                 ? Arrays.asList("&7Lists all priced items permanently on /flea", "&7Unpriced/extra items are returned safely!")
@@ -1096,7 +1096,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
                 return;
             }
-            if (raw == 53) {
+            if (raw == 51) {
                 List<ItemStack> items = new ArrayList<>();
                 for (int i = 0; i < PAGE_SIZE; i++) {
                     ItemStack it = top.getItem(i);
@@ -1136,19 +1136,21 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             List<ItemStack> backItems = new ArrayList<>();
             for (ReviewEntry e : holder.entries) backItems.add(e.item.clone());
             holder.entries.clear();
-            openSellDropGui(p, backItems);
+            Bukkit.getScheduler().runTask(this, () -> openSellDropGui(p, backItems));
             return;
         }
         if (slot == 48) {
             holder.consumed = true;
             for (ReviewEntry e : holder.entries) returnItemSafely(p, e.item);
             holder.entries.clear();
-            p.closeInventory();
-            p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
+            Bukkit.getScheduler().runTask(this, () -> {
+                p.closeInventory();
+                p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
+            });
             return;
         }
         if (slot == 53) {
-            confirmBulkSell(p, holder);
+            Bukkit.getScheduler().runTask(this, () -> confirmBulkSell(p, holder));
             return;
         }
         if (slot < 0 || slot >= holder.entries.size()) return;
