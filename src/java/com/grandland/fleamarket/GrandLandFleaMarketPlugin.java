@@ -7,6 +7,7 @@ import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.Sound;
 import org.bukkit.command.Command;
@@ -19,6 +20,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
@@ -32,6 +35,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -58,6 +62,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private static final int PAGE_SIZE = 45;
 
     private Economy economy;
+    private NamespacedKey uiButtonKey;
     private File listingsFile;
     private File tradersFile;
 
@@ -113,6 +118,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
+        this.uiButtonKey = new NamespacedKey(this, "flea_ui_button");
         this.listingsFile = new File(getDataFolder(), "listings.yml");
         this.tradersFile = new File(getDataFolder(), "traders.yml");
         setupEconomyShopGUI();
@@ -410,7 +416,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             p.sendMessage(color("&8&m-----------------------------------------------------"));
             p.sendMessage(color("&6&lFlea Market Trader Profile &8— &e" + p.getName()));
             p.sendMessage(color("&7• Trader Rep: &6★ " + rep + " &8(" + prof.completedSales + " sales; " + nextRepIn + " more for next Rep)"));
-            p.sendMessage(color("&7• Listing Slots: &e" + used + " / " + cap + " &8(max " + maxSlots + ")"));
+            p.sendMessage(color("&7• Listing Slots: &e" + used + " / " + (cap >= 100000 ? "Unlimited" : String.valueOf(cap))));
             p.sendMessage(color("&7• Total Volume Sold: &a" + formatMoney(prof.totalVolume)));
             p.sendMessage(color("&7• Property Status: " + (ownsProp ? "&aActive Claim (Listings Permanent!)" : "&cNo Claim (Claim land to activate listings)")));
             p.sendMessage(color("&8&m-----------------------------------------------------"));
@@ -593,7 +599,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&eClick to open the Bulk Auto-Price Sell GUI!",
                 "&7Auto-undercuts /flea & /shop (with anti-scam floor)",
                 "&8&m------------------------",
-                "&7Listing Slots: &e" + used + " / " + cap,
+                "&7Listing Slots: &e" + used + " / " + (cap >= 100000 ? "Unlimited" : String.valueOf(cap)),
                 "&7Total Sold: &a" + formatMoney(prof.totalVolume) + " &8(" + prof.completedSales + " sales)",
                 "&7Property: " + (ownsProp ? "&aActive (Listings Permanent)" : "&cNo Claim (Listings Paused)")
             )));
@@ -751,7 +757,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.sendMessage(color("&cYou don't have permission to list items on the Flea Market."));
                 return;
             }
-            openSellDropGui(p, null);
+            Bukkit.getScheduler().runTask(this, () -> openSellDropGui(p, null));
             return;
         }
         if (slot == 50) {
@@ -909,7 +915,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Collections.singletonList("&7Safely returns all items to your inventory")));
         gui.setItem(49, makeButton(Material.PAPER, "&6Auto-Pricing Info",
             Arrays.asList(
-                "&7Available Flea Slots: &e" + avail + " &8(" + used + "/" + cap + " used)",
+                "&7Available Flea Slots: &e" + (cap >= 100000 ? "Unlimited" : String.valueOf(avail))
+                    + " &8(" + used + " active)",
                 "&7Drop any items/stacks in the slots above!",
                 "&a1. &7Undercuts lowest &e/flea &7listing (-" + formatPercent(undercutPercent) + ")",
                 "&a2. &7Otherwise &e" + formatPercent(shopDiscountPercent) + " below /shop &7buy price",
@@ -1032,32 +1039,68 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return disp;
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onSellDropClick(InventoryClickEvent event) {
         Inventory top = event.getView().getTopInventory();
         if (!(top.getHolder() instanceof SellDropHolder holder)) return;
         if (!(event.getWhoClicked() instanceof Player p)) return;
 
-        // Only lock the bottom control bar (slots 45..53 of top inventory)
-        if (event.getClickedInventory() == top && event.getSlot() >= PAGE_SIZE) {
+        // Block double-click / collect-to-cursor (prevents ChestSort & button stealing!)
+        if (event.getClick() == ClickType.DOUBLE_CLICK || event.getAction() == InventoryAction.COLLECT_TO_CURSOR) {
             event.setCancelled(true);
-            int slot = event.getSlot();
-            if (slot == 45 || slot == 48) {
+            return;
+        }
+
+        // Never allow picking up or moving any UI button anywhere
+        if (isUiButton(event.getCurrentItem()) || isUiButton(event.getCursor())) {
+            event.setCancelled(true);
+        }
+
+        // Guard shift-click from player inventory so it can never enter or merge with slots 45..53
+        if (event.getClickedInventory() != top && event.isShiftClick()) {
+            boolean hasDropSpace = false;
+            ItemStack clicked = event.getCurrentItem();
+            for (int i = 0; i < PAGE_SIZE; i++) {
+                ItemStack s = top.getItem(i);
+                if (s == null || s.getType() == Material.AIR) {
+                    hasDropSpace = true;
+                    break;
+                }
+                if (clicked != null && s.isSimilar(clicked) && s.getAmount() < s.getMaxStackSize()) {
+                    hasDropSpace = true;
+                    break;
+                }
+            }
+            if (!hasDropSpace) {
+                event.setCancelled(true);
+            }
+            return;
+        }
+
+        // Lock the bottom control bar (raw slots 45..53)
+        int raw = event.getRawSlot();
+        if (raw >= PAGE_SIZE && raw < 54) {
+            event.setCancelled(true);
+            if (holder.consumed) return;
+
+            if (raw == 45 || raw == 48) {
                 holder.consumed = true;
                 returnDropBoxItems(p, top);
-                if (slot == 45) {
-                    openMarketGui(p, new GuiState());
+                if (raw == 45) {
+                    Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, new GuiState()));
                 } else {
-                    p.closeInventory();
-                    p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        p.closeInventory();
+                        p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
+                    });
                 }
                 return;
             }
-            if (slot == 53) {
+            if (raw == 53) {
                 List<ItemStack> items = new ArrayList<>();
                 for (int i = 0; i < PAGE_SIZE; i++) {
                     ItemStack it = top.getItem(i);
-                    if (it != null && it.getType() != Material.AIR) {
+                    if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
                         items.add(it.clone());
                         top.setItem(i, null);
                     }
@@ -1073,7 +1116,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     entries.add(calculateAutoPrice(p, it));
                 }
                 p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.2f);
-                openSellReviewGui(p, entries);
+                Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, entries));
             }
         }
     }
@@ -1239,11 +1282,17 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private void returnDropBoxItems(Player p, Inventory top) {
         for (int i = 0; i < PAGE_SIZE; i++) {
             ItemStack it = top.getItem(i);
-            if (it != null && it.getType() != Material.AIR) {
+            if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
                 returnItemSafely(p, it);
                 top.setItem(i, null);
             }
         }
+    }
+
+    private boolean isUiButton(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR || uiButtonKey == null) return false;
+        ItemMeta meta = item.getItemMeta();
+        return meta != null && meta.getPersistentDataContainer().has(uiButtonKey, PersistentDataType.BYTE);
     }
 
     private void returnItemSafely(Player p, ItemStack item) {
@@ -1708,7 +1757,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Utilities --------------------
 
-    private static ItemStack makeButton(Material mat, String name, List<String> loreLines) {
+    private ItemStack makeButton(Material mat, String name, List<String> loreLines) {
         ItemStack it = new ItemStack(mat);
         ItemMeta meta = it.getItemMeta();
         if (meta != null) {
@@ -1717,6 +1766,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             for (String line : loreLines) colored.add(color(line));
             meta.setLore(colored);
             meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+            if (uiButtonKey != null) {
+                meta.getPersistentDataContainer().set(uiButtonKey, PersistentDataType.BYTE, (byte) 1);
+            }
             it.setItemMeta(meta);
         }
         return it;
