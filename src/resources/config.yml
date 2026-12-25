@@ -1,0 +1,25 @@
+# =====================================================================
+# GrandLandFleaMarket Configuration
+# Edit any values below and run /flea reload to apply live.
+# =====================================================================
+
+currency-symbol: "⛃"
+
+# Require seller to own at least one active GriefDefender claim for listings to stay active
+# (Listings never expire as long as the seller owns property!)
+require-property: true
+
+# Minimum & maximum listing prices
+min-price: 1.0
+max-price: 100000000.0
+
+# Optional fees (0.0 = 0% fee/tax)
+listing-fee-percent: 0.0
+sale-tax-percent: 0.0
+
+# Tarkov-style Trader Rep & Listing Slot Scaling
+slots:
+  base-slots: 5
+  sales-per-rep: 5
+  bonus-slots-per-rep: 2
+  max-slots: 50

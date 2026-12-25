@@ -1,0 +1,25 @@
+name: GrandLandFleaMarket
+version: 1.0.0
+main: com.grandland.fleamarket.GrandLandFleaMarketPlugin
+api-version: '1.21'
+depend:
+  - Vault
+softdepend:
+  - GriefDefender
+description: Tarkov-style persistent property-backed Player Flea Market with search, category filters, unit-price sorting, and Trader Rep slot scaling
+author: GrandLand
+commands:
+  flea:
+    description: Open and trade on the Grand Land Player Flea Market
+    usage: /flea [sell <price>|search <term>|seller <player>|my|pickup|rep|reload]
+    aliases: [fm, fmarket, fleamarket]
+permissions:
+  grandlandfleamarket.use:
+    description: Browse, search, and buy on the Flea Market
+    default: true
+  grandlandfleamarket.sell:
+    description: List items on the Flea Market (requires active property if enabled)
+    default: true
+  grandlandfleamarket.admin:
+    description: Manage/remove any listing and reload config
+    default: op
