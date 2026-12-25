@@ -13,9 +13,9 @@ require-property: true
 min-price: 1.0
 max-price: 100000000.0
 
-# Optional fees (0.0 = 0% fee/tax)
+# Optional fees (5.0 = 5% Tarkov-style sale tax; physical /warp market stalls stay 0% tax!)
 listing-fee-percent: 0.0
-sale-tax-percent: 0.0
+sale-tax-percent: 5.0
 
 # Tarkov-style Trader Rep & Listing Slot Scaling
 slots:
