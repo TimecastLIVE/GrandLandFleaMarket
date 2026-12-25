@@ -575,7 +575,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 List<Long> ids = new ArrayList<>(group.size());
                 for (Listing gl : group) ids.add(gl.id);
                 holder.slotToListingIds.put(slot, ids);
-                gui.setItem(slot, buildGroupedListingDisplayItem(group, p));
+                gui.setItem(slot, buildGroupedListingDisplayItem(group, p, state.myListingsOnly));
             }
         }
 
@@ -769,7 +769,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return display;
     }
 
-    private ItemStack buildGroupedListingDisplayItem(List<Listing> group, Player viewer) {
+    private ItemStack buildGroupedListingDisplayItem(List<Listing> group, Player viewer, boolean myListingsOnly) {
         // Pick the first non-self listing (FIFO) as the next seller to buy from; fall back to first if all are viewer's
         Listing next = group.get(0);
         boolean hasBuyable = false;
@@ -806,7 +806,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (!active) {
                     lore.add(color("&cPAUSED — Claim land to re-activate!"));
                 }
-                lore.add(color(group.size() > 1 ? "&cClick to Cancel 1 Offer" : "&cClick to Cancel & Reclaim"));
+                if (myListingsOnly) {
+                    lore.add(color("&cClick to Cancel & Reclaim"));
+                } else {
+                    lore.add(color("&7Your Listing &8(Cancel in /flea my)"));
+                }
             } else {
                 lore.add(color(group.size() > 1 ? "&aClick to Buy 1 Offer" : "&aClick to Buy Now"));
             }
@@ -936,8 +940,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
-        // Seller cancelling their own listing (or Admin Shift+Right-Click removing it)
+        // Never accidentally cancel your own listing from the public Buy/Browse screen!
         boolean isOwner = l.seller.equals(p.getUniqueId());
+        if (isOwner && !st.myListingsOnly) {
+            p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+            p.sendMessage(color("&8[&6Flea Market&8] &eYou can't buy your own listing! &7Use &f/flea my &7(My Listings) to cancel it."));
+            return;
+        }
         boolean adminRemove = !isOwner && p.hasPermission("grandlandfleamarket.admin") && event.isShiftClick() && event.isRightClick();
         if (isOwner || adminRemove) {
             listings.remove(listingId);
