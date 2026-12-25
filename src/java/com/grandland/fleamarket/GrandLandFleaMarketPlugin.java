@@ -538,7 +538,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private void openMarketGui(Player p, GuiState state) {
         List<Listing> filtered = getFilteredListings(p, state);
-        int totalPages = Math.max(1, (int) Math.ceil((double) filtered.size() / PAGE_SIZE));
+        List<List<Listing>> groups = buildDisplayGroups(filtered, state.myListingsOnly);
+        int totalPages = Math.max(1, (int) Math.ceil((double) groups.size() / PAGE_SIZE));
         if (state.page >= totalPages) state.page = totalPages - 1;
         if (state.page < 0) state.page = 0;
 
@@ -558,12 +559,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         holder.gui = gui;
 
         int start = state.page * PAGE_SIZE;
-        int end = Math.min(filtered.size(), start + PAGE_SIZE);
+        int end = Math.min(groups.size(), start + PAGE_SIZE);
         for (int i = start; i < end; i++) {
-            Listing l = filtered.get(i);
+            List<Listing> group = groups.get(i);
             int slot = i - start;
-            holder.slotToListingId.put(slot, l.id);
-            gui.setItem(slot, buildListingDisplayItem(l, p));
+            List<Long> ids = new ArrayList<>(group.size());
+            for (Listing gl : group) ids.add(gl.id);
+            holder.slotToListingIds.put(slot, ids);
+            gui.setItem(slot, buildGroupedListingDisplayItem(group, p));
         }
 
         // Control Bar (Row 6: slots 45..53)
@@ -680,26 +683,67 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return false;
     }
 
-    private ItemStack buildListingDisplayItem(Listing l, Player viewer) {
-        ItemStack display = l.item.clone();
+    private List<List<Listing>> buildDisplayGroups(List<Listing> sorted, boolean myListingsOnly) {
+        List<List<Listing>> out = new ArrayList<>();
+        if (myListingsOnly) {
+            for (Listing l : sorted) {
+                out.add(Collections.singletonList(l));
+            }
+            return out;
+        }
+        // Group identical items with the exact same stack size & price (FIFO queue inside each group!)
+        Map<String, List<Listing>> byKey = new LinkedHashMap<>();
+        for (Listing l : sorted) {
+            String key = itemSignature(l.item) + "|Q:" + l.item.getAmount() + "|P:" + round2(l.price);
+            byKey.computeIfAbsent(key, k -> new ArrayList<>()).add(l);
+        }
+        for (List<Listing> grp : byKey.values()) {
+            grp.sort(Comparator.comparingLong(l -> l.createdAtMs));
+            out.add(grp);
+        }
+        return out;
+    }
+
+    private ItemStack buildGroupedListingDisplayItem(List<Listing> group, Player viewer) {
+        // Pick the first non-self listing (FIFO) as the next seller to buy from; fall back to first if all are viewer's
+        Listing next = group.get(0);
+        boolean hasBuyable = false;
+        Set<UUID> uniqueSellers = new java.util.HashSet<>();
+        for (Listing gl : group) {
+            uniqueSellers.add(gl.seller);
+            if (!hasBuyable && !gl.seller.equals(viewer.getUniqueId())) {
+                next = gl;
+                hasBuyable = true;
+            }
+        }
+
+        ItemStack display = next.item.clone();
         ItemMeta meta = display.getItemMeta();
         if (meta != null) {
             List<String> lore = meta.hasLore() && meta.getLore() != null
                 ? new ArrayList<>(meta.getLore())
                 : new ArrayList<>();
             lore.add(color("&8&m------------------------"));
-            lore.add(color("&7Price: &a&l" + formatMoney(l.price)
-                + (l.item.getAmount() > 1 ? (" &8(" + formatMoney(l.price / l.item.getAmount()) + "/ea)") : "")));
-            lore.add(color("&7Seller: &e" + l.sellerName + " &8(&6★ Rep " + getRepLevel(l.seller) + "&8)"));
-            boolean mine = l.seller.equals(viewer.getUniqueId());
-            if (mine) {
-                boolean active = !requireProperty || hasActiveProperty(l.seller);
+            lore.add(color("&7Price: &a&l" + formatMoney(next.price)
+                + (next.item.getAmount() > 1 ? (" &8(" + formatMoney(next.price / next.item.getAmount()) + "/ea)") : "")));
+            if (group.size() > 1) {
+                lore.add(color("&7Available Offers: &b&l" + group.size() + "x &8(same price)"));
+            }
+            if (uniqueSellers.size() > 1) {
+                lore.add(color("&7Next Seller: &e" + next.sellerName + " &8(&6★ Rep " + getRepLevel(next.seller)
+                    + "&8, " + uniqueSellers.size() + " sellers)"));
+            } else {
+                lore.add(color("&7Seller: &e" + next.sellerName + " &8(&6★ Rep " + getRepLevel(next.seller) + "&8)"));
+            }
+            boolean allMine = !hasBuyable;
+            if (allMine) {
+                boolean active = !requireProperty || hasActiveProperty(next.seller);
                 if (!active) {
                     lore.add(color("&cPAUSED — Claim land to re-activate!"));
                 }
-                lore.add(color("&cClick to Cancel & Reclaim"));
+                lore.add(color(group.size() > 1 ? "&cClick to Cancel 1 Offer" : "&cClick to Cancel & Reclaim"));
             } else {
-                lore.add(color("&aClick to Buy Now"));
+                lore.add(color(group.size() > 1 ? "&aClick to Buy 1 Offer" : "&aClick to Buy Now"));
             }
             meta.setLore(lore);
             display.setItemMeta(meta);
@@ -777,12 +821,33 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
         if (slot >= 45) return;
 
-        // Listing Slot Click (0..44)
-        Long listingId = holder.slotToListingId.get(slot);
-        if (listingId == null) return;
+        // Listing Slot Click (0..44) — picks oldest non-self FIFO listing in the stacked group!
+        List<Long> groupIds = holder.slotToListingIds.get(slot);
+        if (groupIds == null || groupIds.isEmpty()) return;
 
-        Listing l = listings.get(listingId);
+        Listing l = null;
+        Long listingId = null;
+        // Prefer buying another player's oldest active listing in this price group
+        for (Long gid : groupIds) {
+            Listing cand = listings.get(gid);
+            if (cand != null && !cand.seller.equals(p.getUniqueId())) {
+                l = cand;
+                listingId = gid;
+                break;
+            }
+        }
+        // If all offers in this group belong to the clicking player, pick their oldest one to cancel
         if (l == null) {
+            for (Long gid : groupIds) {
+                Listing cand = listings.get(gid);
+                if (cand != null) {
+                    l = cand;
+                    listingId = gid;
+                    break;
+                }
+            }
+        }
+        if (l == null || listingId == null) {
             p.sendMessage(color("&8[&6Flea Market&8] &cThat listing was just purchased or removed!"));
             openMarketGui(p, st);
             return;
@@ -987,6 +1052,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
         gui.setItem(49, makeButton(Material.PAPER, "&6Batch Summary", sumLore));
 
+        gui.setItem(51, makeButton(Material.GOLD_BLOCK, "&e&l↻ Recalculate Auto-Prices",
+            Arrays.asList(
+                "&7Re-runs live /flea & /shop auto-pricing",
+                "&7on every item in this batch!"
+            )));
+
         gui.setItem(53, makeButton(readyCount > 0 ? Material.EMERALD_BLOCK : Material.RED_WOOL,
             readyCount > 0 ? "&a&l✔ Confirm & List " + readyCount + " Item(s)" : "&cNo Priced Items Ready",
             readyCount > 0
@@ -1147,6 +1218,17 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.closeInventory();
                 p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
             });
+            return;
+        }
+        if (slot == 51) {
+            holder.consumed = true;
+            List<ReviewEntry> recalced = new ArrayList<>(holder.entries.size());
+            for (ReviewEntry e : holder.entries) {
+                recalced.add(calculateAutoPrice(p, e.item));
+            }
+            holder.entries.clear();
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.25f);
+            Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, recalced));
             return;
         }
         if (slot == 53) {
@@ -1937,7 +2019,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private static final class FleaHolder implements InventoryHolder {
         final GuiState state;
-        final Map<Integer, Long> slotToListingId = new HashMap<>();
+        final Map<Integer, List<Long>> slotToListingIds = new HashMap<>();
         Inventory gui;
 
         FleaHolder(GuiState state) {
