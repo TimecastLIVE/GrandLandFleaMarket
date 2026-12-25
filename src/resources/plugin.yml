@@ -1,5 +1,5 @@
 name: GrandLandFleaMarket
-version: 1.5.0
+version: 1.5.1
 main: com.grandland.fleamarket.GrandLandFleaMarketPlugin
 api-version: '1.21'
 depend:

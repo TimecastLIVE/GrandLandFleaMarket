@@ -1377,6 +1377,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 } else if (e.clampedToFloor) {
                     lore.add(color("&6⚠ Protected above /sellgui (" + formatMoney(e.shopSellTotal) + ")"));
                 }
+            } else if (e.suggestedPrice > 0.0 && e.price > 0.0 && e.price < e.suggestedPrice * 0.70) {
+                lore.add(color("&c&l⚠ WARNING: Way below market (" + formatMoney(e.suggestedPrice) + ")!"));
+            }
+            if (e.suggestedPrice > 0.0 && e.price > e.suggestedPrice * overpriceMultiplier) {
+                lore.add(color("&6⚠ Overpriced (>" + formatPercent(overpriceMultiplier * 100.0)
+                    + " of market) — returns in " + overpriceReturnDays + "d!"));
             }
             if (!fitsSlotCap && e.price > 0.0) {
                 lore.add(color("&cExceeds available slots — will be returned"));
@@ -2569,6 +2575,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private static final class ReviewEntry {
         final ItemStack item;
+        final double suggestedPrice;
         double price;
         String reason;
         final double shopSellTotal;
@@ -2576,6 +2583,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         ReviewEntry(ItemStack item, double price, String reason, double shopSellTotal, boolean clampedToFloor) {
             this.item = item;
+            this.suggestedPrice = price;
             this.price = price;
             this.reason = reason;
             this.shopSellTotal = shopSellTotal;
