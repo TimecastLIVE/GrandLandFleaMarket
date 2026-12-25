@@ -86,6 +86,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private double enchantLevelMultiplier;
     private final Map<String, Double> enchantValues = new HashMap<>();
 
+    // Stale / Overpriced & Foreclosure Maintenance Config
+    private double overpriceMultiplier;
+    private int staleWarnDays;
+    private int overpriceReturnDays;
+    private int foreclosureGraceDays;
+    private double foreclosureSellMultiplier;
+
     // EconomyShopGUI-Premium reflection handles (zero compile-time dep on paid JAR)
     private Method esguiGetBuyPrice;
     private Method esguiGetSellPrice;
@@ -130,6 +137,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             getCommand("flea").setExecutor(this);
             getCommand("flea").setTabCompleter(this);
         }
+
+        // Run stale/overpriced & foreclosure maintenance 15s after startup, then every 30 minutes
+        Bukkit.getScheduler().runTaskTimer(this, this::runMaintenanceSweep, 300L, 36_000L);
 
         getLogger().info("GrandLandFleaMarket v" + getDescription().getVersion()
             + " enabled (" + listings.size() + " persistent listings loaded, ESGUI hook=" + esguiReady + ").");
@@ -189,6 +199,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         this.respectShopSellFloor = getConfig().getBoolean("auto-price.respect-shop-sell-floor", true);
         this.enchantLevelMultiplier = Math.max(1.0, getConfig().getDouble("auto-price.enchant-level-multiplier", 1.65));
 
+        this.overpriceMultiplier = Math.max(1.1, getConfig().getDouble("maintenance.overprice-multiplier", 2.0));
+        this.staleWarnDays = Math.max(1, getConfig().getInt("maintenance.stale-warn-days", 7));
+        this.overpriceReturnDays = Math.max(staleWarnDays + 1, getConfig().getInt("maintenance.overprice-return-days", 10));
+        this.foreclosureGraceDays = Math.max(1, getConfig().getInt("maintenance.foreclosure-grace-days", 14));
+        this.foreclosureSellMultiplier = Math.max(0.1, Math.min(1.0, getConfig().getDouble("maintenance.foreclosure-sell-multiplier", 0.85)));
+
         enchantValues.clear();
         ConfigurationSection eSec = getConfig().getConfigurationSection("auto-price.enchant-values");
         if (eSec != null) {
@@ -229,7 +245,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     @SuppressWarnings("unchecked")
-    private double getShopUnitBuyPrice(Player p, ItemStack sample) {
+    private double getShopUnitBuyPrice(OfflinePlayer p, ItemStack sample) {
         if (!esguiReady || esguiGetBuyPrice == null || sample == null || sample.getType() == Material.AIR) return -1.0;
         try {
             ItemStack one = sample.clone();
@@ -242,8 +258,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 for (Double val : prices.values()) {
                     if (val != null && val > 0.0) return val;
                 }
-            } else {
-                Object res = esguiGetBuyPrice.invoke(null, p, one);
+            } else if (p instanceof Player online) {
+                Object res = esguiGetBuyPrice.invoke(null, online, one);
                 if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
             }
         } catch (Throwable ignored) {
@@ -252,7 +268,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     @SuppressWarnings("unchecked")
-    private double getShopUnitSellPrice(Player p, ItemStack sample) {
+    private double getShopUnitSellPrice(OfflinePlayer p, ItemStack sample) {
         if (!esguiReady || esguiGetSellPrice == null || sample == null || sample.getType() == Material.AIR) return -1.0;
         try {
             ItemStack one = sample.clone();
@@ -627,7 +643,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             pickupCount > 0 ? "&aPickup Box (" + pickupCount + " items!)" : "&7Pickup Box (Empty)",
             Collections.singletonList("&7Click to collect returned/cancelled items")));
 
-        if (!state.itemFilterSig.isEmpty()) {
+        if (state.myListingsOnly) {
+            gui.setItem(52, makeButton(Material.GOLD_BLOCK,
+                "&e&l↻ Auto-Reprice Undercut / Stale",
+                Arrays.asList(
+                    "&7Reprices all of your undercut or overpriced",
+                    "&7listings to current live /flea & /shop auto-prices!",
+                    "&8(Fairly priced listings stay untouched)"
+                )));
+        } else if (!state.itemFilterSig.isEmpty()) {
             gui.setItem(52, makeButton(Material.OAK_DOOR,
                 "&e← Back to All Items",
                 Collections.singletonList("&7Return to the main Flea Market catalog")));
@@ -808,6 +832,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     lore.add(color("&cPAUSED — Claim land to re-activate!"));
                 }
                 if (myListingsOnly) {
+                    // Show undercut / stale overpriced status badges right in /flea my!
+                    double myUnit = next.price / Math.max(1, next.item.getAmount());
+                    double lowestOther = findLowestCompetingUnitPrice(next.item, viewer.getUniqueId());
+                    if (lowestOther > 0.0 && myUnit > lowestOther + 0.009) {
+                        lore.add(color("&e⚠ Undercut! &7Lowest is &a" + formatMoney(lowestOther) + "/ea"));
+                    }
+                    long ageDays = (System.currentTimeMillis() - next.createdAtMs) / 86_400_000L;
+                    double refUnit = estimateReferenceUnitPrice(viewer, next.item, next.seller);
+                    if (refUnit > 0.0 && myUnit > refUnit * overpriceMultiplier) {
+                        long daysLeft = Math.max(0L, overpriceReturnDays - ageDays);
+                        if (ageDays >= staleWarnDays) {
+                            lore.add(color("&c⚠ Overpriced (" + ageDays + "d old) — returns in " + daysLeft + "d!"));
+                        } else {
+                            lore.add(color("&6⚠ Priced >" + formatPercent(overpriceMultiplier * 100.0) + " of market"));
+                        }
+                    }
                     lore.add(color("&cClick to Cancel & Reclaim"));
                 } else {
                     lore.add(color("&7Your Listing &8(Cancel in /flea my)"));
@@ -893,7 +933,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
         if (slot == 52) {
-            if (!st.itemFilterSig.isEmpty()) {
+            if (st.myListingsOnly) {
+                repriceUndercutAndStaleListings(p, st);
+            } else if (!st.itemFilterSig.isEmpty()) {
                 st.itemFilterSig = "";
                 st.itemFilterLabel = "";
                 st.page = 0;
@@ -1679,7 +1721,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return computeEnchantBundleValue(esm.getStoredEnchants(), true);
     }
 
-    private double calculateEnchantedGearValue(Player p, ItemStack item, double shopBuyUnit) {
+    private double calculateEnchantedGearValue(OfflinePlayer p, ItemStack item, double shopBuyUnit) {
         ItemMeta meta = item.getItemMeta();
         if (meta == null || !meta.hasEnchants()) return -1.0;
 
@@ -1915,23 +1957,227 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, st));
     }
 
+    // -------------------- Maintenance: Overpriced Auto-Return, Auto-Reprice & 14d Foreclosure --------------------
+
+    private double findLowestCompetingUnitPrice(ItemStack item, UUID excludeSeller) {
+        String sig = itemSignature(item);
+        double best = Double.MAX_VALUE;
+        for (Listing l : listings.values()) {
+            if (l.seller.equals(excludeSeller)) continue;
+            if (requireProperty && !hasActiveProperty(l.seller)) continue;
+            if (!sig.equals(itemSignature(l.item))) continue;
+            double u = l.price / Math.max(1, l.item.getAmount());
+            if (u < best) best = u;
+        }
+        return best < Double.MAX_VALUE ? best : -1.0;
+    }
+
+    private double estimateReferenceUnitPrice(OfflinePlayer seller, ItemStack stack, UUID sellerId) {
+        double competing = findLowestCompetingUnitPrice(stack, sellerId);
+        if (competing > 0.0) return competing;
+        int customXp = getCustomXpBottleAmount(stack);
+        if (customXp > 0) {
+            double vanillaBuy = getShopUnitBuyPrice(seller, new ItemStack(Material.EXPERIENCE_BOTTLE));
+            double xpUnit = vanillaBuy > 0.0 ? (vanillaBuy / 7.0) : 2.0;
+            return customXp * xpUnit;
+        }
+        if (stack.getType() == Material.ENCHANTED_BOOK) {
+            return calculateEnchantedBookValue(stack);
+        }
+        double shopBuy = getShopUnitBuyPrice(seller, stack);
+        if (hasAnyEnchantments(stack)) {
+            return calculateEnchantedGearValue(seller, stack, shopBuy);
+        }
+        if (shopBuy > 0.0) return shopBuy;
+        return estimateExtractionKeyValue(stack);
+    }
+
+    private void repriceUndercutAndStaleListings(Player p, GuiState st) {
+        int repriced = 0;
+        long now = System.currentTimeMillis();
+        for (Listing l : listings.values()) {
+            if (!l.seller.equals(p.getUniqueId())) continue;
+            double curUnit = l.price / Math.max(1, l.item.getAmount());
+            double lowestOther = findLowestCompetingUnitPrice(l.item, p.getUniqueId());
+            double refUnit = estimateReferenceUnitPrice(p, l.item, p.getUniqueId());
+            long ageDays = (now - l.createdAtMs) / 86_400_000L;
+
+            boolean isUndercut = lowestOther > 0.0 && curUnit > lowestOther + 0.009;
+            boolean isOverpriced = refUnit > 0.0 && curUnit > refUnit * overpriceMultiplier;
+            boolean isStale = ageDays >= staleWarnDays;
+
+            if (!isUndercut && !isOverpriced && !isStale) continue;
+
+            ReviewEntry calc = calculateAutoPrice(p, l.item);
+            if (calc.price >= minPrice && calc.price <= maxPrice && Math.abs(calc.price - l.price) >= 0.01) {
+                l.price = calc.price;
+                l.createdAtMs = now;
+                repriced++;
+            }
+        }
+        if (repriced > 0) {
+            saveData();
+            p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+            p.sendMessage(color("&8[&6Flea Market&8] &aAuto-repriced &e" + repriced
+                + " &aundercut/stale listing(s) to current market auto-prices!"));
+        } else {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
+            p.sendMessage(color("&8[&6Flea Market&8] &7All of your listings are already competitively priced!"));
+        }
+        openMarketGui(p, st);
+    }
+
+    private void runMaintenanceSweep() {
+        if (listings.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        boolean dirty = false;
+
+        // 1. Auto-return OVERPRICED listings (> overpriceMultiplier * ref) unsold for >= overpriceReturnDays
+        long overpriceCutoffMs = overpriceReturnDays * 86_400_000L;
+        List<Long> toReturnOverpriced = new ArrayList<>();
+        for (Listing l : listings.values()) {
+            if ((now - l.createdAtMs) < overpriceCutoffMs) continue;
+            OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
+            double refUnit = estimateReferenceUnitPrice(seller, l.item, l.seller);
+            if (refUnit <= 0.0) continue; // Never auto-return custom/unpriced collectibles
+            double curUnit = l.price / Math.max(1, l.item.getAmount());
+            if (curUnit > refUnit * overpriceMultiplier) {
+                toReturnOverpriced.add(l.id);
+            }
+        }
+        for (Long id : toReturnOverpriced) {
+            Listing l = listings.remove(id);
+            if (l == null) continue;
+            pickupBoxes.computeIfAbsent(l.seller, k -> new ArrayList<>()).add(l.item.clone());
+            TraderProfile prof = getProfile(l.seller);
+            prof.offlineOverpricedReturned++;
+            dirty = true;
+        }
+
+        // 2. 14-Day Foreclosure Liquidation for sellers with no active land claim
+        if (requireProperty) {
+            Set<UUID> activeSellers = new java.util.HashSet<>();
+            for (Listing l : listings.values()) activeSellers.add(l.seller);
+
+            long graceMs = foreclosureGraceDays * 86_400_000L;
+            for (UUID sellerId : activeSellers) {
+                TraderProfile prof = getProfile(sellerId);
+                if (hasActiveProperty(sellerId)) {
+                    if (prof.propertyLostSinceMs != 0L) {
+                        prof.propertyLostSinceMs = 0L;
+                        dirty = true;
+                    }
+                    continue;
+                }
+                if (prof.propertyLostSinceMs == 0L) {
+                    prof.propertyLostSinceMs = now;
+                    dirty = true;
+                    continue;
+                }
+                if ((now - prof.propertyLostSinceMs) < graceMs) continue;
+
+                // Liquidate shop-sellable paused items at foreclosureSellMultiplier; move rare/unsellable to /flea pickup
+                OfflinePlayer offlineSeller = Bukkit.getOfflinePlayer(sellerId);
+                List<Long> sellerIds = new ArrayList<>();
+                for (Listing l : listings.values()) {
+                    if (l.seller.equals(sellerId)) sellerIds.add(l.id);
+                }
+                for (Long id : sellerIds) {
+                    Listing l = listings.remove(id);
+                    if (l == null) continue;
+                    double sellUnit = getShopUnitSellPrice(offlineSeller, l.item);
+                    if (sellUnit > 0.0) {
+                        double payout = round2(sellUnit * l.item.getAmount() * foreclosureSellMultiplier);
+                        if (payout > 0.0) {
+                            EconomyResponse dep = economy.depositPlayer(offlineSeller, payout);
+                            if (dep.transactionSuccess()) {
+                                prof.offlineLiquidated = round2(prof.offlineLiquidated + payout);
+                                prof.offlineLiquidatedCount++;
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                    // Unsellable/rare item -> safely stored in /flea pickup!
+                    pickupBoxes.computeIfAbsent(sellerId, k -> new ArrayList<>()).add(l.item.clone());
+                    dirty = true;
+                }
+            }
+        }
+
+        if (dirty) {
+            saveData();
+        }
+    }
+
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
         TraderProfile prof = traders.get(p.getUniqueId());
-        if (prof != null && prof.offlineSales > 0) {
-            int sales = prof.offlineSales;
-            double earned = prof.offlineEarned;
+        int sales = prof != null ? prof.offlineSales : 0;
+        double earned = prof != null ? prof.offlineEarned : 0.0;
+        int liqCount = prof != null ? prof.offlineLiquidatedCount : 0;
+        double liqPaid = prof != null ? prof.offlineLiquidated : 0.0;
+        int overReturned = prof != null ? prof.offlineOverpricedReturned : 0;
+
+        if (prof != null && (sales > 0 || liqCount > 0 || overReturned > 0)) {
             prof.offlineSales = 0;
             prof.offlineEarned = 0.0;
+            prof.offlineLiquidatedCount = 0;
+            prof.offlineLiquidated = 0.0;
+            prof.offlineOverpricedReturned = 0;
             saveData();
-            Bukkit.getScheduler().runTaskLater(this, () -> {
-                if (p.isOnline()) {
-                    p.sendMessage(color("&8[&6Flea Market&8] &aWhile you were away, you completed &e" + sales
-                        + " &asale(s) earning &e+" + formatMoney(earned) + "&a!"));
-                }
-            }, 60L);
         }
+
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!p.isOnline()) return;
+            if (sales > 0) {
+                p.sendMessage(color("&8[&6Flea Market&8] &aWhile you were away, you completed &e" + sales
+                    + " &asale(s) earning &e+" + formatMoney(earned) + "&a!"));
+            }
+            if (liqCount > 0) {
+                p.sendMessage(color("&8[&6Flea Market&8] &6Foreclosure Notice: &e" + liqCount
+                    + " &7paused listing(s) (no claim for " + foreclosureGraceDays + "+ days) were liquidated for &a+"
+                    + formatMoney(liqPaid) + "&7! Any rare items were saved in &f/flea pickup&7."));
+            }
+            if (overReturned > 0) {
+                p.sendMessage(color("&8[&6Flea Market&8] &e" + overReturned
+                    + " &7overpriced listing(s) went unsold for " + overpriceReturnDays
+                    + " days and were returned safely to &f/flea pickup&7."));
+            }
+
+            // Gentle login nudge if the player has undercut or stale overpriced listings
+            int undercutCount = 0;
+            int staleOverpricedCount = 0;
+            long now = System.currentTimeMillis();
+            for (Listing l : listings.values()) {
+                if (!l.seller.equals(p.getUniqueId())) continue;
+                double myUnit = l.price / Math.max(1, l.item.getAmount());
+                double lowestOther = findLowestCompetingUnitPrice(l.item, p.getUniqueId());
+                if (lowestOther > 0.0 && myUnit > lowestOther + 0.009) {
+                    undercutCount++;
+                }
+                long ageDays = (now - l.createdAtMs) / 86_400_000L;
+                if (ageDays >= staleWarnDays) {
+                    double refUnit = estimateReferenceUnitPrice(p, l.item, p.getUniqueId());
+                    if (refUnit > 0.0 && myUnit > refUnit * overpriceMultiplier) {
+                        staleOverpricedCount++;
+                    }
+                }
+            }
+            if (undercutCount > 0 || staleOverpricedCount > 0) {
+                StringBuilder msg = new StringBuilder("&8[&6Flea Market&8] &e");
+                if (undercutCount > 0) {
+                    msg.append(undercutCount).append(" &7of your listings have been undercut");
+                }
+                if (staleOverpricedCount > 0) {
+                    if (undercutCount > 0) msg.append(" &7and &c");
+                    msg.append(staleOverpricedCount).append(" &7overpriced listing(s) are ").append(staleWarnDays).append("+ days old");
+                }
+                msg.append(" &7— open &f/flea my &7and click &e↻ Auto-Reprice&7!");
+                p.sendMessage(color(msg.toString()));
+            }
+        }, 60L);
     }
 
     // -------------------- Categorization --------------------
@@ -2029,6 +2275,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         prof.totalVolume = c.getDouble("volume", 0.0);
                         prof.offlineSales = c.getInt("offline-sales", 0);
                         prof.offlineEarned = c.getDouble("offline-earned", 0.0);
+                        prof.propertyLostSinceMs = c.getLong("property-lost-since", 0L);
+                        prof.offlineLiquidated = c.getDouble("offline-liquidated", 0.0);
+                        prof.offlineLiquidatedCount = c.getInt("offline-liquidated-count", 0);
+                        prof.offlineOverpricedReturned = c.getInt("offline-overpriced-returned", 0);
                         traders.put(UUID.fromString(u), prof);
                     } catch (Exception ignored) {
                     }
@@ -2064,6 +2314,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 tYml.set(base + "volume", prof.totalVolume);
                 tYml.set(base + "offline-sales", prof.offlineSales);
                 tYml.set(base + "offline-earned", prof.offlineEarned);
+                tYml.set(base + "property-lost-since", prof.propertyLostSinceMs);
+                tYml.set(base + "offline-liquidated", prof.offlineLiquidated);
+                tYml.set(base + "offline-liquidated-count", prof.offlineLiquidatedCount);
+                tYml.set(base + "offline-overpriced-returned", prof.offlineOverpricedReturned);
             }
             tYml.save(tradersFile);
         } catch (IOException e) {
@@ -2284,7 +2538,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         final String sellerName;
         final ItemStack item;
         double price;
-        final long createdAtMs;
+        long createdAtMs;
 
         Listing(long id, UUID seller, String sellerName, ItemStack item, double price, long createdAtMs) {
             this.id = id;
@@ -2301,5 +2555,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double totalVolume;
         int offlineSales;
         double offlineEarned;
+        long propertyLostSinceMs;
+        double offlineLiquidated;
+        int offlineLiquidatedCount;
+        int offlineOverpricedReturned;
     }
 }

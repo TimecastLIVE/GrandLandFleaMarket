@@ -24,6 +24,19 @@ slots:
   bonus-slots-per-rep: 0
   max-slots: 999999
 
+# Smart Stale / Overpriced & Foreclosure Maintenance
+maintenance:
+  # Listings priced above (overprice-multiplier * fair auto-price) are considered overpriced
+  overprice-multiplier: 2.0
+  # Days unsold before nudging the seller on login / in /flea my
+  stale-warn-days: 7
+  # Days unsold before an OVERPRICED listing auto-returns to /flea pickup (fairly priced listings stay permanent!)
+  overprice-return-days: 10
+  # Foreclosure liquidation: if seller has NO active claim for this many days, paused listings liquidate/return
+  foreclosure-grace-days: 14
+  # Payout multiplier of /sellgui value on foreclosure liquidation (0.85 = 85%)
+  foreclosure-sell-multiplier: 0.85
+
 # WoW Auctionator-style Bulk Sell Auto-Pricing (/flea sell)
 auto-price:
   # When undercutting another player's lowest /flea listing: lower by this % (at least min-undercut)
