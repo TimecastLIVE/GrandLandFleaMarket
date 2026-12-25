@@ -1113,7 +1113,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         gui.setItem(45, makeButton(Material.ARROW, "&e← Back to Drop Box",
             Collections.singletonList("&7Add or remove items from this batch")));
-        gui.setItem(48, makeButton(Material.BARRIER, "&cCancel & Return All",
+        gui.setItem(47, makeButton(Material.BARRIER, "&cCancel & Return All",
             Collections.singletonList("&7Safely returns all items to your inventory")));
 
         double estNet = round2(totalGross * (1.0 - (saleTaxPercent / 100.0)));
@@ -1134,6 +1134,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             sumLore.add("&7extra items will be safely returned to you.");
         }
         gui.setItem(49, makeButton(Material.PAPER, "&6Batch Summary", sumLore));
+
+        gui.setItem(50, makeButton(Material.COMPARATOR, "&b&l± Adjust All Prices",
+            Arrays.asList(
+                "&eLeft-Click: &c-5% All &8| &eRight-Click: &a+5% All",
+                "&eShift+Left: &c-10% All &8| &eShift+Right: &a+10% All",
+                "&7Quickly discount or raise your whole batch!",
+                "&8(Click Recalculate anytime to reset)"
+            )));
 
         gui.setItem(51, makeButton(Material.GOLD_BLOCK, "&e&l↻ Recalculate Auto-Prices",
             Arrays.asList(
@@ -1293,7 +1301,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Bukkit.getScheduler().runTask(this, () -> openSellDropGui(p, backItems));
             return;
         }
-        if (slot == 48) {
+        if (slot == 47 || slot == 48) {
             holder.consumed = true;
             for (ReviewEntry e : holder.entries) returnItemSafely(p, e.item);
             holder.entries.clear();
@@ -1301,6 +1309,38 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.closeInventory();
                 p.sendMessage(color("&8[&6Flea Market&8] &7Bulk sell cancelled — all items returned."));
             });
+            return;
+        }
+        if (slot == 50) {
+            double mult;
+            String tag;
+            if (event.isShiftClick() && event.isLeftClick()) {
+                mult = 0.90;
+                tag = "Batch (-10%)";
+            } else if (event.isShiftClick() && event.isRightClick()) {
+                mult = 1.10;
+                tag = "Batch (+10%)";
+            } else if (event.isLeftClick()) {
+                mult = 0.95;
+                tag = "Batch (-5%)";
+            } else if (event.isRightClick()) {
+                mult = 1.05;
+                tag = "Batch (+5%)";
+            } else {
+                return;
+            }
+            for (ReviewEntry e : holder.entries) {
+                if (e.price > 0.0) {
+                    e.price = Math.max(minPrice, Math.min(maxPrice, roundCleanPrice(e.price * mult)));
+                    e.reason = tag;
+                    e.clampedToFloor = false;
+                }
+            }
+            holder.consumed = true;
+            List<ReviewEntry> updated = new ArrayList<>(holder.entries);
+            holder.entries.clear();
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, mult < 1.0 ? 0.9f : 1.15f);
+            Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, updated));
             return;
         }
         if (slot == 51) {
