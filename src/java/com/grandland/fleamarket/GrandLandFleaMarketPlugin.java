@@ -742,10 +742,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             out.addAll(bySig.values());
             return out;
         }
-        // Item Offers Drill-Down View: stack identical (qty + price) offers into 1 FIFO slot!
+        // Item Offers Drill-Down View: pool all stacks at the exact same UNIT price (FIFO commodity pool!)
         Map<String, List<Listing>> byKey = new LinkedHashMap<>();
         for (Listing l : sorted) {
-            String key = itemSignature(l.item) + "|Q:" + l.item.getAmount() + "|P:" + round2(l.price);
+            double unit = Math.max(0.01, round2(l.price / Math.max(1, l.item.getAmount())));
+            String key = itemSignature(l.item) + "|U:" + unit;
             byKey.computeIfAbsent(key, k -> new ArrayList<>()).add(l);
         }
         for (List<Listing> grp : byKey.values()) {
@@ -798,26 +799,47 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         // Pick the first non-self listing (FIFO) as the next seller to buy from; fall back to first if all are viewer's
         Listing next = group.get(0);
         boolean hasBuyable = false;
+        int totalStock = 0;
+        int buyableStock = 0;
         Set<UUID> uniqueSellers = new java.util.HashSet<>();
         for (Listing gl : group) {
             uniqueSellers.add(gl.seller);
-            if (!hasBuyable && !gl.seller.equals(viewer.getUniqueId())) {
-                next = gl;
-                hasBuyable = true;
+            totalStock += gl.item.getAmount();
+            if (!gl.seller.equals(viewer.getUniqueId())) {
+                buyableStock += gl.item.getAmount();
+                if (!hasBuyable) {
+                    next = gl;
+                    hasBuyable = true;
+                }
             }
         }
 
+        int maxStack = Math.max(1, next.item.getMaxStackSize());
+        double unitPrice = Math.max(0.01, round2(next.price / Math.max(1, next.item.getAmount())));
+
         ItemStack display = next.item.clone();
+        if (!myListingsOnly && maxStack > 1) {
+            display.setAmount(Math.min(maxStack, Math.max(1, hasBuyable ? buyableStock : totalStock)));
+        }
         ItemMeta meta = display.getItemMeta();
         if (meta != null) {
             List<String> lore = meta.hasLore() && meta.getLore() != null
                 ? new ArrayList<>(meta.getLore())
                 : new ArrayList<>();
             lore.add(color("&8&m------------------------"));
-            lore.add(color("&7Price: &a&l" + formatMoney(next.price)
-                + (next.item.getAmount() > 1 ? (" &8(" + formatMoney(next.price / next.item.getAmount()) + "/ea)") : "")));
-            if (group.size() > 1) {
-                lore.add(color("&7Available Offers: &b&l" + group.size() + "x &8(same price)"));
+            if (!myListingsOnly && maxStack > 1 && totalStock > 1) {
+                int refStack = Math.min(maxStack, hasBuyable ? buyableStock : totalStock);
+                double stackPrice = round2(unitPrice * refStack);
+                lore.add(color("&7Price: &a&l" + formatMoney(unitPrice) + "/ea"
+                    + (refStack > 1 ? (" &8(" + formatMoney(stackPrice) + " / " + refStack + "x)") : "")));
+                lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalStock)
+                    + (hasBuyable && buyableStock < totalStock ? (" &8(" + String.format(Locale.US, "%,d", buyableStock) + " buyable)") : "")));
+            } else {
+                lore.add(color("&7Price: &a&l" + formatMoney(next.price)
+                    + (next.item.getAmount() > 1 ? (" &8(" + formatMoney(unitPrice) + "/ea)") : "")));
+                if (!myListingsOnly && group.size() > 1) {
+                    lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalStock)));
+                }
             }
             if (uniqueSellers.size() > 1) {
                 lore.add(color("&7Next Seller: &e" + next.sellerName + " &8(&6★ Rep " + getRepLevel(next.seller)
@@ -853,13 +875,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     lore.add(color("&7Your Listing &8(Cancel in /flea my)"));
                 }
             } else {
-                if (next.item.getAmount() > 1) {
-                    double unit = Math.max(0.01, round2(next.price / next.item.getAmount()));
-                    lore.add(color("&aLeft-Click: &fBuy Full Stack &8(" + next.item.getAmount() + "x)"));
-                    lore.add(color("&aRight-Click: &fBuy 1 Item &8(" + formatMoney(unit) + ")"));
-                    lore.add(color("&aShift+Left-Click: &fBuy Custom Amount"));
+                if (buyableStock > 1 && maxStack > 1) {
+                    int stackBuy = Math.min(maxStack, buyableStock);
+                    lore.add(color("&aLeft-Click: &fBuy " + (stackBuy == maxStack ? ("1 Stack (" + maxStack + "x)") : (stackBuy + "x"))
+                        + " &8(" + formatMoney(round2(unitPrice * stackBuy)) + ")"));
+                    lore.add(color("&aRight-Click: &fBuy 1 Item &8(" + formatMoney(unitPrice) + ")"));
+                    lore.add(color("&aShift+Left-Click: &fBuy Custom Amount &8(1–" + String.format(Locale.US, "%,d", buyableStock) + ")"));
                 } else {
-                    lore.add(color(group.size() > 1 ? "&aClick to Buy 1 Offer" : "&aClick to Buy Now"));
+                    lore.add(color("&aClick to Buy Now"));
                 }
             }
             meta.setLore(lore);
@@ -1014,99 +1037,164 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
-        // Purchase Flow (supports Full Stack, Single Item, and Custom Quantity!)
-        int stackAmt = l.item.getAmount();
-        if (stackAmt > 1 && event.isShiftClick() && event.isLeftClick()) {
-            final double unit = Math.max(0.01, round2(l.price / stackAmt));
+        // Purchase Flow (Commodity Pool: Full Stack, Single Item, or Any Multi-Stack Custom Quantity!)
+        int maxStack = Math.max(1, l.item.getMaxStackSize());
+        int buyableStock = 0;
+        for (Long gid : groupIds) {
+            Listing cand = listings.get(gid);
+            if (cand != null && !cand.seller.equals(p.getUniqueId())) {
+                buyableStock += cand.item.getAmount();
+            }
+        }
+        if (buyableStock > 1 && maxStack > 1 && event.isShiftClick() && event.isLeftClick()) {
+            final double unit = Math.max(0.01, round2(l.price / Math.max(1, l.item.getAmount())));
             final String itemLabel = friendlyItemName(l.item);
-            pendingCustomBuys.put(p.getUniqueId(), new PendingCustomBuy(listingId, st));
+            final int totalAvail = buyableStock;
+            pendingCustomBuys.put(p.getUniqueId(), new PendingCustomBuy(new ArrayList<>(groupIds), st));
             Bukkit.getScheduler().runTask(this, () -> {
                 p.closeInventory();
                 p.sendMessage(color("&8[&6Flea Market&8] &eType how many &f" + itemLabel
-                    + " &eto buy &7(1–" + stackAmt + " @ " + formatMoney(unit) + "/ea, or type &fcancel&7):"));
+                    + " &eto buy &7(1–" + String.format(Locale.US, "%,d", totalAvail)
+                    + " @ " + formatMoney(unit) + "/ea, or type &fcancel&7):"));
             });
             return;
         }
-        int buyQty = (stackAmt > 1 && event.isRightClick() && !event.isShiftClick()) ? 1 : stackAmt;
-        executePurchase(p, listingId, buyQty, st);
+        int buyQty;
+        if (buyableStock > 1 && maxStack > 1) {
+            buyQty = (event.isRightClick() && !event.isShiftClick()) ? 1 : Math.min(maxStack, buyableStock);
+        } else {
+            buyQty = l.item.getAmount();
+        }
+        executePoolPurchase(p, groupIds, buyQty, st);
     }
 
-    private void executePurchase(Player p, long listingId, int requestedQty, GuiState st) {
-        Listing l = listings.get(listingId);
-        if (l == null || l.item.getAmount() <= 0) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cThat listing was just purchased or removed!"));
+    private void executePoolPurchase(Player p, List<Long> poolIds, int requestedQty, GuiState st) {
+        List<Listing> activePool = new ArrayList<>();
+        int totalAvailable = 0;
+        for (Long id : poolIds) {
+            Listing l = listings.get(id);
+            if (l != null && l.item.getAmount() > 0 && !l.seller.equals(p.getUniqueId())) {
+                activePool.add(l);
+                totalAvailable += l.item.getAmount();
+            }
+        }
+        if (activePool.isEmpty() || totalAvailable <= 0) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cThose listings were just purchased or removed!"));
             openMarketGui(p, st);
             return;
         }
-        if (l.seller.equals(p.getUniqueId())) {
-            p.sendMessage(color("&8[&6Flea Market&8] &eYou can't buy your own listing!"));
+
+        int targetQty = Math.max(1, Math.min(totalAvailable, requestedQty));
+        ItemStack template = activePool.get(0).item.clone();
+        int maxStack = Math.max(1, template.getMaxStackSize());
+        int slotsNeeded = (int) Math.ceil((double) targetQty / maxStack);
+
+        int emptySlots = 0;
+        for (ItemStack invItem : p.getInventory().getStorageContents()) {
+            if (invItem == null || invItem.getType() == Material.AIR) emptySlots++;
+        }
+        if (emptySlots < slotsNeeded) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cClear at least &e" + slotsNeeded
+                + " &cempty inventory slot(s) before buying &e" + String.format(Locale.US, "%,d", targetQty) + "x&c!"));
             openMarketGui(p, st);
             return;
         }
 
-        int totalQty = l.item.getAmount();
-        int buyQty = Math.max(1, Math.min(totalQty, requestedQty));
-        boolean fullBuy = (buyQty >= totalQty);
-        double charge = fullBuy ? l.price : Math.max(0.01, round2(l.price * ((double) buyQty / totalQty)));
+        // Dry-run FIFO slice calculation across all listings in this price pool
+        List<Listing> sliceListings = new ArrayList<>();
+        List<Integer> sliceQtys = new ArrayList<>();
+        List<Boolean> sliceFulls = new ArrayList<>();
+        List<Double> sliceCharges = new ArrayList<>();
 
-        if (p.getInventory().firstEmpty() == -1) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cClear at least 1 empty inventory slot before buying!"));
+        int remaining = targetQty;
+        double totalCharge = 0.0;
+        for (Listing l : activePool) {
+            if (remaining <= 0) break;
+            int totalQty = l.item.getAmount();
+            int take = Math.min(totalQty, remaining);
+            boolean full = (take >= totalQty);
+            double charge = full ? l.price : Math.max(0.01, round2(l.price * ((double) take / totalQty)));
+            sliceListings.add(l);
+            sliceQtys.add(take);
+            sliceFulls.add(full);
+            sliceCharges.add(charge);
+            totalCharge = round2(totalCharge + charge);
+            remaining -= take;
+        }
+
+        if (!economy.has(p, totalCharge)) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(totalCharge)
+                + " &cto buy &e" + String.format(Locale.US, "%,d", targetQty) + "x&c."));
+            openMarketGui(p, st);
             return;
         }
 
-        if (!economy.has(p, charge)) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(charge) + " &cto buy " + buyQty + "x."));
-            return;
-        }
-
-        EconomyResponse withdraw = economy.withdrawPlayer(p, charge);
+        EconomyResponse withdraw = economy.withdrawPlayer(p, totalCharge);
         if (!withdraw.transactionSuccess()) {
             p.sendMessage(color("&cPayment failed: " + withdraw.errorMessage));
             return;
         }
 
-        double sellerGets = round2(charge * (1.0 - (saleTaxPercent / 100.0)));
-        OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
-        EconomyResponse deposit = economy.depositPlayer(seller, sellerGets);
-        if (!deposit.transactionSuccess()) {
-            economy.depositPlayer(p, charge);
-            p.sendMessage(color("&cTransaction failed — your payment was refunded."));
-            return;
+        // Pay each seller their exact FIFO share & update/remove listings
+        Map<UUID, Double> sellerPayouts = new LinkedHashMap<>();
+        Map<UUID, Integer> sellerItemsSold = new LinkedHashMap<>();
+        for (int i = 0; i < sliceListings.size(); i++) {
+            Listing l = sliceListings.get(i);
+            int take = sliceQtys.get(i);
+            boolean full = sliceFulls.get(i);
+            double charge = sliceCharges.get(i);
+            double sellerGets = round2(charge * (1.0 - (saleTaxPercent / 100.0)));
+
+            OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
+            economy.depositPlayer(seller, sellerGets);
+
+            if (full) {
+                listings.remove(l.id);
+            } else {
+                l.item.setAmount(l.item.getAmount() - take);
+                l.price = Math.max(0.01, round2(l.price - charge));
+            }
+
+            TraderProfile prof = getProfile(l.seller);
+            if (full) prof.completedSales++;
+            prof.totalVolume = round2(prof.totalVolume + charge);
+
+            sellerPayouts.merge(l.seller, sellerGets, (a, b) -> round2(a + b));
+            sellerItemsSold.merge(l.seller, take, Integer::sum);
         }
 
-        ItemStack boughtItem = l.item.clone();
-        boughtItem.setAmount(buyQty);
-
-        if (fullBuy) {
-            listings.remove(listingId);
-        } else {
-            l.item.setAmount(totalQty - buyQty);
-            l.price = Math.max(0.01, round2(l.price - charge));
+        // Deliver purchased items in clean max-stack chunks
+        int toGive = targetQty;
+        while (toGive > 0) {
+            int chunk = Math.min(maxStack, toGive);
+            ItemStack give = template.clone();
+            give.setAmount(chunk);
+            returnItemSafely(p, give);
+            toGive -= chunk;
         }
-        p.getInventory().addItem(boughtItem);
 
-        TraderProfile prof = getProfile(l.seller);
-        if (fullBuy) {
-            prof.completedSales++;
-        }
-        prof.totalVolume = round2(prof.totalVolume + charge);
-
-        Player onlineSeller = Bukkit.getPlayer(l.seller);
-        if (onlineSeller != null && onlineSeller.isOnline()) {
-            onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought &e"
-                + buyQty + "x " + friendlyItemName(boughtItem) + " &afrom your listing for &e+"
-                + formatMoney(sellerGets) + "&a!"
-                + (fullBuy ? "" : (" &7(" + l.item.getAmount() + " left)"))));
-            onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
-        } else {
-            prof.offlineEarned = round2(prof.offlineEarned + sellerGets);
-            prof.offlineSales++;
+        // Notify each seller (or record offline earnings)
+        for (Map.Entry<UUID, Double> e : sellerPayouts.entrySet()) {
+            UUID sid = e.getKey();
+            double earned = e.getValue();
+            int qtySold = sellerItemsSold.getOrDefault(sid, 0);
+            Player onlineSeller = Bukkit.getPlayer(sid);
+            if (onlineSeller != null && onlineSeller.isOnline()) {
+                onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought &e"
+                    + String.format(Locale.US, "%,d", qtySold) + "x " + friendlyItemName(template)
+                    + " &afrom your listings for &e+" + formatMoney(earned) + "&a!"));
+                onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
+            } else {
+                TraderProfile prof = getProfile(sid);
+                prof.offlineEarned = round2(prof.offlineEarned + earned);
+                prof.offlineSales++;
+            }
         }
 
         saveData();
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-        p.sendMessage(color("&8[&6Flea Market&8] &aBought &e" + buyQty + "x " + friendlyItemName(boughtItem)
-            + " &afrom &e" + l.sellerName + " &afor &e" + formatMoney(charge) + "&a!"));
+        p.sendMessage(color("&8[&6Flea Market&8] &aBought &e" + String.format(Locale.US, "%,d", targetQty)
+            + "x " + friendlyItemName(template) + " &afor &e" + formatMoney(totalCharge) + "&a!"));
         openMarketGui(p, st);
     }
 
@@ -1937,7 +2025,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.sendMessage(color("&8[&6Flea Market&8] &cEnter a valid positive whole number!"));
                     openMarketGui(p, customBuy.returnState);
                 } else {
-                    executePurchase(p, customBuy.listingId, qty, customBuy.returnState);
+                    executePoolPurchase(p, customBuy.poolIds, qty, customBuy.returnState);
                 }
             });
             return;
@@ -2523,11 +2611,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private static final class PendingCustomBuy {
-        final long listingId;
+        final List<Long> poolIds;
         final GuiState returnState;
 
-        PendingCustomBuy(long listingId, GuiState returnState) {
-            this.listingId = listingId;
+        PendingCustomBuy(List<Long> poolIds, GuiState returnState) {
+            this.poolIds = poolIds;
             this.returnState = returnState;
         }
     }
