@@ -1510,7 +1510,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             } else if (e.suggestedPrice > 0.0 && e.price > 0.0 && e.price < e.suggestedPrice * 0.70) {
                 lore.add(color("&c&l⚠ WARNING: Way below market (" + formatMoney(e.suggestedPrice) + ")!"));
             }
-            if (e.suggestedPrice > 0.0 && e.price > e.suggestedPrice * overpriceMultiplier) {
+            double overpriceRef = Math.max(e.suggestedPrice, e.shopBuyTotal);
+            if (overpriceRef > 0.0 && e.price > overpriceRef * overpriceMultiplier) {
                 lore.add(color("&6⚠ Overpriced (>" + formatPercent(overpriceMultiplier * 100.0)
                     + " of market) — returns in " + overpriceReturnDays + "d!"));
             }
@@ -2244,22 +2245,24 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private double estimateReferenceUnitPrice(OfflinePlayer seller, ItemStack stack, UUID sellerId) {
         double competing = findLowestCompetingUnitPrice(stack, sellerId);
-        if (competing > 0.0) return competing;
+        double shopBuy = getShopUnitBuyPrice(seller, stack);
+        double baseRef = Math.max(competing, shopBuy);
+        if (baseRef > 0.0 && stack.getType() != Material.ENCHANTED_BOOK && !hasAnyEnchantments(stack) && getCustomXpBottleAmount(stack) <= 0) {
+            return baseRef;
+        }
         int customXp = getCustomXpBottleAmount(stack);
         if (customXp > 0) {
             double vanillaBuy = getShopUnitBuyPrice(seller, new ItemStack(Material.EXPERIENCE_BOTTLE));
             double xpUnit = vanillaBuy > 0.0 ? (vanillaBuy / 7.0) : 2.0;
-            return customXp * xpUnit;
+            return Math.max(competing, customXp * xpUnit);
         }
         if (stack.getType() == Material.ENCHANTED_BOOK) {
-            return calculateEnchantedBookValue(seller, stack);
+            return Math.max(baseRef, calculateEnchantedBookValue(seller, stack));
         }
-        double shopBuy = getShopUnitBuyPrice(seller, stack);
         if (hasAnyEnchantments(stack)) {
-            return calculateEnchantedGearValue(seller, stack, shopBuy);
+            return Math.max(baseRef, calculateEnchantedGearValue(seller, stack, shopBuy));
         }
-        if (shopBuy > 0.0) return shopBuy;
-        return estimateExtractionKeyValue(stack);
+        return Math.max(baseRef, estimateExtractionKeyValue(stack));
     }
 
     private void repriceUndercutAndStaleListings(Player p, GuiState st) {
