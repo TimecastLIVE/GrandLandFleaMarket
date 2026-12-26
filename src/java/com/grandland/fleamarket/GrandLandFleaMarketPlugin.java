@@ -2698,9 +2698,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return false;
         ItemMeta meta = item.getItemMeta();
         if (meta == null) return false;
-        NamespacedKey firKey = new NamespacedKey("grandlandextraction", "found_in_raid");
-        Byte val = meta.getPersistentDataContainer().get(firKey, PersistentDataType.BYTE);
+        org.bukkit.persistence.PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        Byte val = pdc.get(new NamespacedKey("grandlandextraction", "found_in_raid"), PersistentDataType.BYTE);
         if (val != null && val == (byte) 1) return true;
+        // Also recognize existing Extraction Keys, Mount Bridles & Blueprint artifacts that predate the FiR tag!
+        if (pdc.has(new NamespacedKey("grandlandextraction", "extract_key_tier"), PersistentDataType.STRING)) return true;
+        if (pdc.has(new NamespacedKey("grandlandextraction", "fir_mount"), PersistentDataType.STRING)) return true;
+        if (pdc.has(new NamespacedKey("grandlandextraction", "fir_blueprint"), PersistentDataType.STRING)) return true;
         if (meta.hasLore() && meta.getLore() != null) {
             for (String line : meta.getLore()) {
                 if (line != null && ChatColor.stripColor(line).contains("Found in Raid")) {
