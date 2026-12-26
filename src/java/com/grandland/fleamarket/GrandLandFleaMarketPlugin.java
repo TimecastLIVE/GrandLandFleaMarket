@@ -587,7 +587,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 String sig = itemSignature(group.get(0).item);
                 holder.slotToCatalogSig.put(slot, sig);
                 holder.slotToCatalogLabel.put(slot, friendlyItemName(group.get(0).item));
-                gui.setItem(slot, buildCatalogSummaryItem(group));
+                gui.setItem(slot, buildCatalogSummaryItem(group, p));
             } else {
                 List<Long> ids = new ArrayList<>(group.size());
                 for (Listing gl : group) ids.add(gl.id);
@@ -756,7 +756,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return out;
     }
 
-    private ItemStack buildCatalogSummaryItem(List<Listing> group) {
+    private ItemStack buildCatalogSummaryItem(List<Listing> group, Player viewer) {
         Listing cheapest = group.get(0);
         double minUnit = Double.MAX_VALUE;
         double maxUnit = 0.0;
@@ -783,6 +783,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             lore.add(color("&8&m------------------------"));
             lore.add(color("&7Lowest Price: &a&l" + formatMoney(minUnit) + "/ea"
                 + (cheapest.item.getAmount() > 1 ? (" &8(" + formatMoney(cheapest.price) + " for " + cheapest.item.getAmount() + ")") : "")));
+            double shopBuyUnit = getShopUnitBuyPrice(viewer, cheapest.item);
+            if (shopBuyUnit > 0.0) {
+                lore.add(color(formatShopCompareLine(minUnit, shopBuyUnit)));
+            }
             if (maxUnit > minUnit + 0.005) {
                 lore.add(color("&7Price Range: &e" + formatMoney(minUnit) + " &7– &e" + formatMoney(maxUnit) + "/ea"));
             }
@@ -793,6 +797,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             display.setItemMeta(meta);
         }
         return display;
+    }
+
+    private String formatShopCompareLine(double fleaUnit, double shopUnit) {
+        double pct = ((fleaUnit - shopUnit) / shopUnit) * 100.0;
+        int roundedPct = (int) Math.round(Math.abs(pct));
+        if (fleaUnit < shopUnit - 0.005) {
+            return "&7/shop Price: &f" + formatMoney(shopUnit) + "/ea &a(-" + Math.max(1, roundedPct) + "% cheaper!)";
+        }
+        if (fleaUnit > shopUnit + 0.005) {
+            return "&7/shop Price: &f" + formatMoney(shopUnit) + "/ea &c(+" + Math.max(1, roundedPct) + "% above /shop!)";
+        }
+        return "&7/shop Price: &f" + formatMoney(shopUnit) + "/ea &7(same as /shop)";
     }
 
     private ItemStack buildGroupedListingDisplayItem(List<Listing> group, Player viewer, boolean myListingsOnly) {
@@ -840,6 +856,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (!myListingsOnly && group.size() > 1) {
                     lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalStock)));
                 }
+            }
+            double shopBuyUnit = getShopUnitBuyPrice(viewer, next.item);
+            if (shopBuyUnit > 0.0) {
+                lore.add(color(formatShopCompareLine(unitPrice, shopBuyUnit)));
             }
             if (uniqueSellers.size() > 1) {
                 lore.add(color("&7Next Seller: &e" + next.sellerName + " &8(&6★ Rep " + getRepLevel(next.seller)
@@ -1370,6 +1390,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 lore.add(color("&c&lNEEDS MANUAL PRICE &8(Not in /flea or /shop)"));
             }
             lore.add(color("&7Source: &b" + e.reason));
+            if (e.shopBuyTotal > 0.0) {
+                double shopUnit = e.shopBuyTotal / Math.max(1, e.item.getAmount());
+                lore.add(color("&7/shop Price: &f" + formatMoney(e.shopBuyTotal)
+                    + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(shopUnit) + "/ea)") : "")));
+                if (e.price > e.shopBuyTotal + 0.005) {
+                    lore.add(color("&c&l⚠ WARNING: Higher than /shop (" + formatMoney(e.shopBuyTotal) + ")!"));
+                }
+            }
             if (e.shopSellTotal > 0.0) {
                 double net = e.price > 0.0 ? round2(e.price * (1.0 - (saleTaxPercent / 100.0))) : 0.0;
                 if (e.price > 0.0 && net < e.shopSellTotal) {
@@ -1718,6 +1746,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private ReviewEntry calculateAutoPrice(Player p, ItemStack stack) {
         int qty = Math.max(1, stack.getAmount());
         double shopBuyUnit = getShopUnitBuyPrice(p, stack);
+        double shopBuyTotal = shopBuyUnit > 0.0 ? round2(shopBuyUnit * qty) : -1.0;
         double shopSellUnit = getShopUnitSellPrice(p, stack);
         double shopSellTotal = shopSellUnit > 0.0 ? round2(shopSellUnit * qty) : -1.0;
 
@@ -1803,10 +1832,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 clamped = true;
             }
             double total = Math.max(minPrice, Math.min(maxPrice, roundCleanPrice(chosenUnit * qty)));
-            return new ReviewEntry(stack, total, reason, shopSellTotal, clamped);
+            return new ReviewEntry(stack, total, reason, shopBuyTotal, shopSellTotal, clamped);
         }
 
-        return new ReviewEntry(stack, -1.0, "Needs manual price", shopSellTotal, false);
+        return new ReviewEntry(stack, -1.0, "Needs manual price", shopBuyTotal, shopSellTotal, false);
     }
 
     private double calculateEnchantedBookValue(ItemStack book) {
@@ -2578,14 +2607,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         final double suggestedPrice;
         double price;
         String reason;
+        final double shopBuyTotal;
         final double shopSellTotal;
         boolean clampedToFloor;
 
-        ReviewEntry(ItemStack item, double price, String reason, double shopSellTotal, boolean clampedToFloor) {
+        ReviewEntry(ItemStack item, double price, String reason, double shopBuyTotal, double shopSellTotal, boolean clampedToFloor) {
             this.item = item;
             this.suggestedPrice = price;
             this.price = price;
             this.reason = reason;
+            this.shopBuyTotal = shopBuyTotal;
             this.shopSellTotal = shopSellTotal;
             this.clampedToFloor = clampedToFloor;
         }
