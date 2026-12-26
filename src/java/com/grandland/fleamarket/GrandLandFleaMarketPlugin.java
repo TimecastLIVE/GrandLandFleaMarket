@@ -694,7 +694,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             case LOWEST_UNIT -> out.sort(Comparator
                 .comparingDouble((Listing l) -> l.price / Math.max(1, l.item.getAmount()))
                 .thenComparingDouble(l -> l.price));
-            case HIGHEST_PRICE -> out.sort((a, b) -> Double.compare(b.price, a.price));
+            case HIGHEST_PRICE -> out.sort(Comparator
+                .comparingDouble((Listing l) -> l.price / Math.max(1, l.item.getAmount())).reversed()
+                .thenComparing(Comparator.comparingDouble((Listing l) -> l.price).reversed()));
             case NEWEST -> out.sort((a, b) -> Long.compare(b.createdAtMs, a.createdAtMs));
         }
         return out;
@@ -2549,9 +2551,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private enum SortMode {
-        LOWEST_PRICE("Lowest Price"),
         LOWEST_UNIT("Lowest Unit Price"),
-        HIGHEST_PRICE("Highest Price"),
+        HIGHEST_PRICE("Highest Unit Price"),
+        LOWEST_PRICE("Lowest Stack Price"),
         NEWEST("Newest Listed");
 
         final String displayName;
