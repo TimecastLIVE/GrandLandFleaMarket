@@ -735,6 +735,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     if (en != null && en.toLowerCase(Locale.ROOT).replace('_', ' ').contains(q)) return true;
                 }
             }
+            if (meta.hasLore() && meta.getLore() != null) {
+                for (String line : meta.getLore()) {
+                    if (line != null && ChatColor.stripColor(line).toLowerCase(Locale.ROOT).contains(q)) return true;
+                }
+            }
         }
         return false;
     }
