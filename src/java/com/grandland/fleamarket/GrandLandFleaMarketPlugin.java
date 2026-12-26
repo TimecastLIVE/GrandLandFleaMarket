@@ -898,11 +898,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
             } else {
                 if (buyableStock > 1 && maxStack > 1) {
-                    int stackBuy = Math.min(maxStack, buyableStock);
-                    lore.add(color("&aLeft-Click: &fBuy " + (stackBuy == maxStack ? ("1 Stack (" + maxStack + "x)") : (stackBuy + "x"))
-                        + " &8(" + formatMoney(round2(unitPrice * stackBuy)) + ")"));
-                    lore.add(color("&aRight-Click: &fBuy 1 Item &8(" + formatMoney(unitPrice) + ")"));
-                    lore.add(color("&aShift+Left-Click: &fBuy Custom Amount &8(1–" + String.format(Locale.US, "%,d", buyableStock) + ")"));
+                    lore.add(color("&aClick to Choose Quantity &8(1 – " + String.format(Locale.US, "%,d", buyableStock) + ")"));
                 } else {
                     lore.add(color("&aClick to Buy Now"));
                 }
@@ -1059,7 +1055,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
-        // Purchase Flow (Commodity Pool: Full Stack, Single Item, or Any Multi-Stack Custom Quantity!)
+        // Purchase Flow: for stackable pools with >1 item, open the Buy Quantity Picker GUI!
         int maxStack = Math.max(1, l.item.getMaxStackSize());
         int buyableStock = 0;
         for (Long gid : groupIds) {
@@ -1068,26 +1064,130 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 buyableStock += cand.item.getAmount();
             }
         }
-        if (buyableStock > 1 && maxStack > 1 && event.isShiftClick() && event.isLeftClick()) {
-            final double unit = Math.max(0.01, round2(l.price / Math.max(1, l.item.getAmount())));
-            final String itemLabel = friendlyItemName(l.item);
-            final int totalAvail = buyableStock;
-            pendingCustomBuys.put(p.getUniqueId(), new PendingCustomBuy(new ArrayList<>(groupIds), st));
+        if (buyableStock > 1 && maxStack > 1) {
+            final List<Long> poolCopy = new ArrayList<>(groupIds);
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.15f);
+            Bukkit.getScheduler().runTask(this, () -> openBuyPickerGui(p, poolCopy, st));
+            return;
+        }
+        executePoolPurchase(p, groupIds, l.item.getAmount(), st);
+    }
+
+    private void openBuyPickerGui(Player p, List<Long> poolIds, GuiState returnState) {
+        List<Listing> activePool = new ArrayList<>();
+        int totalAvail = 0;
+        for (Long id : poolIds) {
+            Listing cand = listings.get(id);
+            if (cand != null && cand.item.getAmount() > 0 && !cand.seller.equals(p.getUniqueId())) {
+                activePool.add(cand);
+                totalAvail += cand.item.getAmount();
+            }
+        }
+        if (activePool.isEmpty() || totalAvail <= 0) {
+            p.sendMessage(color("&8[&6Flea Market&8] &cThose listings were just purchased or removed!"));
+            openMarketGui(p, returnState);
+            return;
+        }
+
+        Listing sample = activePool.get(0);
+        int maxStack = Math.max(1, sample.item.getMaxStackSize());
+        double unitPrice = Math.max(0.01, round2(sample.price / Math.max(1, sample.item.getAmount())));
+        String itemName = friendlyItemName(sample.item);
+
+        BuyPickerHolder holder = new BuyPickerHolder(poolIds, returnState, totalAvail, unitPrice, itemName);
+        Inventory gui = Bukkit.createInventory(holder, 27, color("&6Buy &e" + truncate(itemName, 16) + " &8(" + formatMoney(unitPrice) + "/ea)"));
+        holder.gui = gui;
+
+        ItemStack filler = makeButton(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) gui.setItem(i, filler);
+
+        // Center Item Preview (slot 4)
+        ItemStack preview = sample.item.clone();
+        preview.setAmount(1);
+        ItemMeta pm = preview.getItemMeta();
+        if (pm != null) {
+            List<String> plore = pm.hasLore() && pm.getLore() != null ? new ArrayList<>(pm.getLore()) : new ArrayList<>();
+            plore.add(color("&8&m------------------------"));
+            plore.add(color("&7Unit Price: &a&l" + formatMoney(unitPrice) + "/ea"));
+            double shopBuy = getShopUnitBuyPrice(p, sample.item);
+            if (shopBuy > 0.0) {
+                plore.add(color(formatShopCompareLine(unitPrice, shopBuy)));
+            }
+            plore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalAvail)));
+            pm.setLore(plore);
+            preview.setItemMeta(pm);
+        }
+        gui.setItem(4, preview);
+
+        // Quantity Preset Buttons (Row 2: slots 10..16)
+        addBuyOption(gui, holder, 10, 1, Material.LIME_STAINED_GLASS_PANE, unitPrice);
+        if (totalAvail >= 8) addBuyOption(gui, holder, 11, 8, Material.LIME_STAINED_GLASS_PANE, unitPrice);
+        if (totalAvail >= 16) addBuyOption(gui, holder, 12, 16, Material.LIME_STAINED_GLASS_PANE, unitPrice);
+        if (totalAvail >= 32) addBuyOption(gui, holder, 13, 32, Material.LIME_STAINED_GLASS_PANE, unitPrice);
+
+        int stackAmt = Math.min(maxStack, totalAvail);
+        if (stackAmt > 1 && stackAmt != 8 && stackAmt != 16 && stackAmt != 32) {
+            addBuyOption(gui, holder, 14, stackAmt, Material.EMERALD_BLOCK, unitPrice);
+        } else if (totalAvail >= maxStack) {
+            addBuyOption(gui, holder, 14, maxStack, Material.EMERALD_BLOCK, unitPrice);
+        }
+
+        // Custom Quantity Button (slot 16)
+        gui.setItem(16, makeButton(Material.OAK_SIGN, "&e&lCustom Amount",
+            Arrays.asList(
+                "&7Click to type any quantity in chat!",
+                "&7Available: &b1 – " + String.format(Locale.US, "%,d", totalAvail)
+            )));
+
+        // Back Button (slot 22)
+        gui.setItem(22, makeButton(Material.ARROW, "&e← Back to Flea Market",
+            Collections.singletonList("&7Cancel without buying")));
+
+        p.openInventory(gui);
+    }
+
+    private void addBuyOption(Inventory gui, BuyPickerHolder holder, int slot, int qty, Material mat, double unitPrice) {
+        double est = round2(unitPrice * qty);
+        holder.slotToQty.put(slot, qty);
+        ItemStack btn = makeButton(mat,
+            "&a&lBuy " + qty + "x",
+            Arrays.asList(
+                "&7Total Cost: &a" + formatMoney(est),
+                "&7Unit Price: &f" + formatMoney(unitPrice) + "/ea",
+                "&eClick to purchase!"
+            ));
+        btn.setAmount(Math.min(64, Math.max(1, qty)));
+        gui.setItem(slot, btn);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onBuyPickerClick(InventoryClickEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof BuyPickerHolder holder)) return;
+        event.setCancelled(true);
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (event.getClickedInventory() != top) return;
+
+        int slot = event.getSlot();
+        if (slot == 22) {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+            Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, holder.returnState));
+            return;
+        }
+        if (slot == 16) {
+            pendingCustomBuys.put(p.getUniqueId(), new PendingCustomBuy(new ArrayList<>(holder.poolIds), holder.returnState));
             Bukkit.getScheduler().runTask(this, () -> {
                 p.closeInventory();
-                p.sendMessage(color("&8[&6Flea Market&8] &eType how many &f" + itemLabel
-                    + " &eto buy &7(1–" + String.format(Locale.US, "%,d", totalAvail)
-                    + " @ " + formatMoney(unit) + "/ea, or type &fcancel&7):"));
+                p.sendMessage(color("&8[&6Flea Market&8] &eType how many &f" + holder.itemName
+                    + " &eto buy &7(1–" + String.format(Locale.US, "%,d", holder.totalAvail)
+                    + " @ " + formatMoney(holder.unitPrice) + "/ea, or type &fcancel&7):"));
             });
             return;
         }
-        int buyQty;
-        if (buyableStock > 1 && maxStack > 1) {
-            buyQty = (event.isRightClick() && !event.isShiftClick()) ? 1 : Math.min(maxStack, buyableStock);
-        } else {
-            buyQty = l.item.getAmount();
+        Integer qty = holder.slotToQty.get(slot);
+        if (qty != null && qty > 0) {
+            Bukkit.getScheduler().runTask(this, () -> executePoolPurchase(p, holder.poolIds, qty, holder.returnState));
         }
-        executePoolPurchase(p, groupIds, buyQty, st);
     }
 
     private void executePoolPurchase(Player p, List<Long> poolIds, int requestedQty, GuiState st) {
@@ -1223,7 +1323,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onGuiDrag(InventoryDragEvent event) {
         Inventory top = event.getView().getTopInventory();
-        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder) {
+        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder || top.getHolder() instanceof BuyPickerHolder) {
             event.setCancelled(true);
             return;
         }
@@ -1799,12 +1899,17 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             chosenUnit = storedXp * xpUnitPrice * (1.0 - (shopDiscountPercent / 100.0));
             reason = String.format(Locale.US, "%,d XP (%s below /shop XP)", storedXp, formatPercent(shopDiscountPercent));
         } else if (stack.getType() == Material.ENCHANTED_BOOK) {
-            // Priority 2a: Multi-Enchantment Book Math
-            double bookVal = calculateEnchantedBookValue(stack);
-            if (bookVal > 0.0) {
-                chosenUnit = bookVal;
-                int cnt = countEnchants(stack);
-                reason = cnt > 1 ? ("Multi-Enchant Book (" + cnt + " enchants)") : "Enchanted Book Math";
+            // Priority 2a: If /shop sells this exact book, undercut /shop directly; otherwise use live /shop-backed multi-enchant math!
+            if (shopBuyUnit > 0.0) {
+                chosenUnit = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0));
+                reason = formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+            } else {
+                double bookVal = calculateEnchantedBookValue(p, stack);
+                if (bookVal > 0.0) {
+                    chosenUnit = bookVal * (1.0 - (shopDiscountPercent / 100.0));
+                    int cnt = countEnchants(stack);
+                    reason = cnt > 1 ? ("Multi-Enchant Book (" + cnt + " enchants)") : "Enchanted Book Math";
+                }
             }
         } else if (hasAnyEnchantments(stack)) {
             // Priority 2b: Enchanted Gear (Base + Enchant Math + Durability Scaling)
@@ -1828,6 +1933,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         if (chosenUnit > 0.0) {
+            // Never auto-price above /shop buy price when /shop sells this exact item!
+            if (shopBuyUnit > 0.0) {
+                double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0));
+                if (chosenUnit > shopCap) {
+                    chosenUnit = shopCap;
+                    reason = formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+                }
+            }
             // Apply anti-self-scam safety floor (never auto-list below /shop sell value after tax!)
             if (safeFloorUnit > 0.0 && chosenUnit < safeFloorUnit) {
                 chosenUnit = safeFloorUnit;
@@ -1840,10 +1953,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return new ReviewEntry(stack, -1.0, "Needs manual price", shopBuyTotal, shopSellTotal, false);
     }
 
-    private double calculateEnchantedBookValue(ItemStack book) {
+    private double calculateEnchantedBookValue(OfflinePlayer p, ItemStack book) {
         ItemMeta meta = book.getItemMeta();
         if (!(meta instanceof EnchantmentStorageMeta esm) || !esm.hasStoredEnchants()) return -1.0;
-        return computeEnchantBundleValue(esm.getStoredEnchants(), true);
+        return computeEnchantBundleValue(p, esm.getStoredEnchants(), true);
     }
 
     private double calculateEnchantedGearValue(OfflinePlayer p, ItemStack item, double shopBuyUnit) {
@@ -1854,7 +1967,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0))
             : estimateGearBaseMaterialValue(item.getType());
 
-        double enchVal = computeEnchantBundleValue(meta.getEnchants(), false) * 0.75;
+        double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false) * 0.75;
         double rawTotal = baseItemVal + enchVal;
 
         // Scale by remaining durability (35% floor + 65% durability ratio)
@@ -1863,7 +1976,33 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return rawTotal * durMult;
     }
 
-    private double computeEnchantBundleValue(Map<Enchantment, Integer> enchants, boolean isBook) {
+    private double lookupSingleEnchantShopPrice(OfflinePlayer p, Enchantment ench, int level) {
+        if (!esguiReady || p == null) return -1.0;
+        // 1. Check exact enchantment + level in /shop
+        double exact = getShopUnitBuyPrice(p, makeSingleEnchantBook(ench, level));
+        if (exact > 0.0) return exact;
+        // 2. Check max-level book in /shop and scale down proportionally (many /shop entries only list max level!)
+        int maxLvl = Math.max(1, ench.getMaxLevel());
+        if (level != maxLvl) {
+            double maxShop = getShopUnitBuyPrice(p, makeSingleEnchantBook(ench, maxLvl));
+            if (maxShop > 0.0) {
+                return maxShop / Math.pow(enchantLevelMultiplier, maxLvl - level);
+            }
+        }
+        return -1.0;
+    }
+
+    private static ItemStack makeSingleEnchantBook(Enchantment ench, int level) {
+        ItemStack book = new ItemStack(Material.ENCHANTED_BOOK);
+        ItemMeta meta = book.getItemMeta();
+        if (meta instanceof EnchantmentStorageMeta esm) {
+            esm.addStoredEnchant(ench, level, true);
+            book.setItemMeta(esm);
+        }
+        return book;
+    }
+
+    private double computeEnchantBundleValue(OfflinePlayer p, Map<Enchantment, Integer> enchants, boolean isBook) {
         if (enchants == null || enchants.isEmpty()) return 0.0;
 
         List<Map.Entry<Enchantment, Double>> scored = new ArrayList<>();
@@ -1876,8 +2015,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 hasCurse = true;
                 continue;
             }
-            double base = enchantValues.getOrDefault(name, enchantValues.getOrDefault("DEFAULT", 500.0));
-            double val = base * Math.pow(enchantLevelMultiplier, lvl - 1);
+            double shopVal = lookupSingleEnchantShopPrice(p, ench, lvl);
+            double val;
+            if (shopVal > 0.0) {
+                val = shopVal;
+            } else {
+                double base = enchantValues.getOrDefault(name, enchantValues.getOrDefault("DEFAULT", 500.0));
+                val = base * Math.pow(enchantLevelMultiplier, lvl - 1);
+            }
             scored.add(Map.entry(ench, val));
         }
 
@@ -2107,7 +2252,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return customXp * xpUnit;
         }
         if (stack.getType() == Material.ENCHANTED_BOOK) {
-            return calculateEnchantedBookValue(stack);
+            return calculateEnchantedBookValue(seller, stack);
         }
         double shopBuy = getShopUnitBuyPrice(seller, stack);
         if (hasAnyEnchantments(stack)) {
@@ -2643,6 +2788,29 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         FleaHolder(GuiState state) {
             this.state = state;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return gui;
+        }
+    }
+
+    private static final class BuyPickerHolder implements InventoryHolder {
+        final List<Long> poolIds;
+        final GuiState returnState;
+        final int totalAvail;
+        final double unitPrice;
+        final String itemName;
+        final Map<Integer, Integer> slotToQty = new HashMap<>();
+        Inventory gui;
+
+        BuyPickerHolder(List<Long> poolIds, GuiState returnState, int totalAvail, double unitPrice, String itemName) {
+            this.poolIds = poolIds;
+            this.returnState = returnState;
+            this.totalAvail = totalAvail;
+            this.unitPrice = unitPrice;
+            this.itemName = itemName;
         }
 
         @Override
