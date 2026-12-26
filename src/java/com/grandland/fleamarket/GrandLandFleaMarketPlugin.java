@@ -400,6 +400,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return true;
         }
 
+        if (sub.equals("fir") || sub.equals("raid") || sub.equals("foundinraid")) {
+            GuiState st = new GuiState();
+            st.category = Category.FOUND_IN_RAID;
+            openMarketGui(p, st);
+            return true;
+        }
+
         if (sub.equals("seller") || sub.equals("player")) {
             if (args.length < 2) {
                 p.sendMessage(color("&8[&6Flea Market&8] &eUsage: /flea seller <playerName>"));
@@ -445,6 +452,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.sendMessage(color("&7• &e/flea &7— Open searchable Flea Market GUI (cheapest first!)"));
         p.sendMessage(color("&7• &e/flea sell &7— Open &aBulk Auto-Price Sell GUI &7(undercuts /flea & /shop!)"));
         p.sendMessage(color("&7• &e/flea sell <price> &7— Quick-list held item permanently (requires active claim)"));
+        p.sendMessage(color("&7• &e/flea fir &7— Filter to &6✔ Found in Raid &7items &a(0% sale tax!)"));
         p.sendMessage(color("&7• &e/flea search <term> &7— Search items & enchantments"));
         p.sendMessage(color("&7• &e/flea seller <name> &7— Filter by seller &8| &e/flea my &7— Manage your listings"));
         p.sendMessage(color("&7• &e/flea pickup &7— Claim returned items &8| &e/flea rep &7— View Trader Rep & slots"));
@@ -532,7 +540,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            List<String> opts = new ArrayList<>(Arrays.asList("sell", "search", "seller", "my", "pickup", "rep"));
+            List<String> opts = new ArrayList<>(Arrays.asList("sell", "fir", "search", "seller", "my", "pickup", "rep"));
             if (sender.hasPermission("grandlandfleamarket.admin")) opts.add("reload");
             String pre = args[0].toLowerCase(Locale.ROOT);
             opts.removeIf(s -> !s.startsWith(pre));
@@ -683,7 +691,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
             if (!sellerQ.isEmpty() && !l.sellerName.toLowerCase(Locale.ROOT).contains(sellerQ)) continue;
             if (!state.itemFilterSig.isEmpty() && !state.itemFilterSig.equals(itemSignature(l.item))) continue;
-            if (state.category != Category.ALL && categorize(l.item) != state.category) continue;
+            if (state.category == Category.FOUND_IN_RAID) {
+                if (!isFoundInRaid(l.item)) continue;
+            } else if (state.category != Category.ALL && categorize(l.item) != state.category) {
+                continue;
+            }
             if (!q.isEmpty() && !matchesSearch(l, q)) continue;
 
             out.add(l);
@@ -1265,7 +1277,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             int take = sliceQtys.get(i);
             boolean full = sliceFulls.get(i);
             double charge = sliceCharges.get(i);
-            double sellerGets = round2(charge * (1.0 - (saleTaxPercent / 100.0)));
+            double effectiveTax = isFoundInRaid(l.item) ? 0.0 : saleTaxPercent;
+            double sellerGets = round2(charge * (1.0 - (effectiveTax / 100.0)));
 
             OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
             economy.depositPlayer(seller, sellerGets);
@@ -1302,9 +1315,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             int qtySold = sellerItemsSold.getOrDefault(sid, 0);
             Player onlineSeller = Bukkit.getPlayer(sid);
             if (onlineSeller != null && onlineSeller.isOnline()) {
+                String firNote = isFoundInRaid(template) ? " &a(0% FiR Tax!)" : "";
                 onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought &e"
                     + String.format(Locale.US, "%,d", qtySold) + "x " + friendlyItemName(template)
-                    + " &afrom your listings for &e+" + formatMoney(earned) + "&a!"));
+                    + " &afrom your listings for &e+" + formatMoney(earned) + firNote + "&a!"));
                 onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
             } else {
                 TraderProfile prof = getProfile(sid);
@@ -1484,7 +1498,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 double unit = e.price / Math.max(1, e.item.getAmount());
                 lore.add(color("&7List Price: &a&l" + formatMoney(e.price)
                     + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(unit) + "/ea)") : "")));
-                if (saleTaxPercent > 0.0) {
+                if (isFoundInRaid(e.item)) {
+                    lore.add(color("&7You Receive: &a" + formatMoney(e.price) + " &a(0% FiR Tax!)"));
+                } else if (saleTaxPercent > 0.0) {
                     double net = round2(e.price * (1.0 - (saleTaxPercent / 100.0)));
                     lore.add(color("&7You Receive: &e" + formatMoney(net) + " &8(after " + formatPercent(saleTaxPercent) + " tax)"));
                 }
@@ -1501,11 +1517,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
             }
             if (e.shopSellTotal > 0.0) {
-                double net = e.price > 0.0 ? round2(e.price * (1.0 - (saleTaxPercent / 100.0))) : 0.0;
+                double effectiveTax = isFoundInRaid(e.item) ? 0.0 : saleTaxPercent;
+                double net = e.price > 0.0 ? round2(e.price * (1.0 - (effectiveTax / 100.0))) : 0.0;
                 if (e.price > 0.0 && net < e.shopSellTotal) {
-                    lore.add(color("&c&l⚠ WARNING: Less than /sellgui (" + formatMoney(e.shopSellTotal) + ")!"));
+                    lore.add(color("&c&l⚠ WARNING: Less than /sell (" + formatMoney(e.shopSellTotal) + ")!"));
                 } else if (e.clampedToFloor) {
-                    lore.add(color("&6⚠ Protected above /sellgui (" + formatMoney(e.shopSellTotal) + ")"));
+                    lore.add(color("&6⚠ Protected above /sell (" + formatMoney(e.shopSellTotal) + ")"));
                 }
             } else if (e.suggestedPrice > 0.0 && e.price > 0.0 && e.price < e.suggestedPrice * 0.70) {
                 lore.add(color("&c&l⚠ WARNING: Way below market (" + formatMoney(e.suggestedPrice) + ")!"));
@@ -1853,8 +1870,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double shopSellUnit = getShopUnitSellPrice(p, stack);
         double shopSellTotal = shopSellUnit > 0.0 ? round2(shopSellUnit * qty) : -1.0;
 
-        // Tax-adjusted safety floor so seller ALWAYS nets slightly more than /sellgui
-        double taxKeep = Math.max(0.1, 1.0 - (saleTaxPercent / 100.0));
+        // Tax-adjusted safety floor so seller ALWAYS nets slightly more than /sell (0% tax on Found in Raid!)
+        double effectiveTax = isFoundInRaid(stack) ? 0.0 : saleTaxPercent;
+        double taxKeep = Math.max(0.1, 1.0 - (effectiveTax / 100.0));
         double safeFloorUnit = (respectShopSellFloor && shopSellUnit > 0.0)
             ? (shopSellUnit / taxKeep) * 1.02
             : -1.0;
@@ -2671,8 +2689,26 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Models & Enums --------------------
 
+    private boolean isFoundInRaid(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return false;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return false;
+        NamespacedKey firKey = new NamespacedKey("grandlandextraction", "found_in_raid");
+        Byte val = meta.getPersistentDataContainer().get(firKey, PersistentDataType.BYTE);
+        if (val != null && val == (byte) 1) return true;
+        if (meta.hasLore() && meta.getLore() != null) {
+            for (String line : meta.getLore()) {
+                if (line != null && ChatColor.stripColor(line).contains("Found in Raid")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private enum Category {
         ALL("All Items", "All", Material.NETHER_STAR),
+        FOUND_IN_RAID("Found in Raid", "FiR", Material.TRIAL_KEY),
         WEAPONS_TOOLS("Weapons & Tools", "Tools", Material.DIAMOND_PICKAXE),
         ARMOR("Armor & Elytra", "Armor", Material.DIAMOND_CHESTPLATE),
         BOOKS("Enchanted Books", "Books", Material.ENCHANTED_BOOK),
