@@ -3020,21 +3020,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     + " days and were returned safely to &f/flea pickup&7."));
             }
 
-            // Gentle login nudge if the player has undercut or stale overpriced listings
+            // Gentle login nudge if the player has undercut or stale overpriced listings (reuses auditListing so it matches Auto-Reprice!)
             int undercutCount = 0;
             int staleOverpricedCount = 0;
             long now = System.currentTimeMillis();
             for (Listing l : listings.values()) {
-                if (!l.seller.equals(p.getUniqueId())) continue;
-                double myUnit = l.price / Math.max(1, l.item.getAmount());
-                double lowestOther = findLowestCompetingUnitPrice(l.item, p.getUniqueId());
-                if (lowestOther > 0.0 && myUnit > lowestOther + 0.009) {
+                if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
+                AuditResult ar = auditListing(p, l);
+                if (ar.status == AuditStatus.UNDERCUT) {
                     undercutCount++;
-                }
-                long ageDays = (now - l.createdAtMs) / 86_400_000L;
-                if (ageDays >= staleWarnDays) {
-                    double refUnit = estimateReferenceUnitPrice(p, l.item, p.getUniqueId());
-                    if (refUnit > 0.0 && myUnit > refUnit * overpriceMultiplier) {
+                } else if (ar.status == AuditStatus.OVERPRICED) {
+                    long ageDays = (now - l.createdAtMs) / 86_400_000L;
+                    if (ageDays >= staleWarnDays) {
                         staleOverpricedCount++;
                     }
                 }
