@@ -522,6 +522,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             p.sendMessage(color("&8[&6Flea Market&8] &cHold the item or stack you want to sell in your main hand!"));
             return;
         }
+        if (isPartiallyUsedExtractionKey(hand)) {
+            p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+            p.sendMessage(partialKeyRejectMessage(hand));
+            return;
+        }
 
         double price = parsePrice(priceArg);
         if (price < minPrice || price > maxPrice) {
@@ -1759,17 +1764,35 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
             if (raw == 51) {
                 List<ItemStack> items = new ArrayList<>();
+                boolean rejectedPartialKey = false;
                 for (int i = 0; i < PAGE_SIZE; i++) {
                     ItemStack it = top.getItem(i);
                     if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
-                        items.add(it.clone());
-                        top.setItem(i, null);
+                        if (isPartiallyUsedExtractionKey(it)) {
+                            top.setItem(i, null);
+                            returnItemSafely(p, it);
+                            p.sendMessage(partialKeyRejectMessage(it));
+                            rejectedPartialKey = true;
+                        } else {
+                            items.add(it.clone());
+                        }
                     }
                 }
-                if (items.isEmpty()) {
-                    p.sendMessage(color("&8[&6Flea Market&8] &eDrop at least 1 item into the box first!"));
+                if (rejectedPartialKey) {
                     p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                }
+                if (items.isEmpty()) {
+                    if (!rejectedPartialKey) {
+                        p.sendMessage(color("&8[&6Flea Market&8] &eDrop at least 1 item into the box first!"));
+                        p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                    }
                     return;
+                }
+                for (int i = 0; i < PAGE_SIZE; i++) {
+                    ItemStack it = top.getItem(i);
+                    if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
+                        top.setItem(i, null);
+                    }
                 }
                 holder.consumed = true;
                 List<ReviewEntry> entries = new ArrayList<>();
@@ -1785,6 +1808,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 for (int i = 0; i < PAGE_SIZE; i++) {
                     ItemStack it = top.getItem(i);
                     if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
+                        if (isPartiallyUsedExtractionKey(it)) {
+                            p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                            p.sendMessage(partialKeyRejectMessage(it));
+                            return;
+                        }
                         items.add(it.clone());
                     }
                 }
@@ -1940,6 +1968,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double totalListed = 0.0;
 
         for (ReviewEntry e : batch) {
+            if (isPartiallyUsedExtractionKey(e.item)) {
+                returnItemSafely(p, e.item);
+                p.sendMessage(partialKeyRejectMessage(e.item));
+                returnedCount++;
+                continue;
+            }
             if (e.price < minPrice || e.price > maxPrice || listedCount >= avail) {
                 returnItemSafely(p, e.item);
                 returnedCount++;
@@ -2322,13 +2356,34 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private static double estimateExtractionKeyValue(ItemStack item) {
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null || !meta.hasDisplayName()) return -1.0;
-        String dn = ChatColor.stripColor(meta.getDisplayName()).toLowerCase(Locale.ROOT);
-        if (dn.contains("marked room key")) return 15000.0;
-        if (dn.contains("vault key")) return 7500.0;
-        if (dn.contains("armory key")) return 3500.0;
-        return -1.0;
+        if (item == null || !item.hasItemMeta()) return -1.0;
+        String tier = getExtractionKeyTier(item);
+        double base = -1.0;
+        if (tier != null) {
+            base = switch (tier.toLowerCase(Locale.ROOT)) {
+                case "marked" -> 15000.0;
+                case "vault" -> 7500.0;
+                case "armory" -> 3500.0;
+                default -> -1.0;
+            };
+        }
+        if (base <= 0.0) {
+            ItemMeta meta = item.getItemMeta();
+            if (meta == null || !meta.hasDisplayName()) return -1.0;
+            String dn = ChatColor.stripColor(meta.getDisplayName()).toLowerCase(Locale.ROOT);
+            if (dn.contains("marked room key")) base = 15000.0;
+            else if (dn.contains("vault key")) base = 7500.0;
+            else if (dn.contains("armory key")) base = 3500.0;
+        }
+        if (base <= 0.0) return -1.0;
+        if (tier != null) {
+            int max = getExtractionKeyMaxUses(tier);
+            int uses = getExtractionKeyUses(item);
+            if (uses >= 0 && uses < max) {
+                return base * ((double) uses / max);
+            }
+        }
+        return base;
     }
 
     private static boolean hasAnyEnchantments(ItemStack item) {
@@ -2368,6 +2423,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         int customXp = getCustomXpBottleAmount(item);
         if (customXp > 0) {
             sb.append("|XP:").append(customXp);
+        }
+        String keyTier = getExtractionKeyTier(item);
+        if (keyTier != null) {
+            int uses = getExtractionKeyUses(item);
+            int max = getExtractionKeyMaxUses(keyTier);
+            sb.append("|KEY:").append(keyTier.toLowerCase(Locale.ROOT)).append(':').append(uses).append('/').append(max);
         }
         ItemMeta meta = item.getItemMeta();
         if (meta != null) {
@@ -2473,6 +2534,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         return;
                     }
                     if (fee > 0.0) economy.withdrawPlayer(p, fee);
+                }
+                for (ItemStack it : setPend.items) {
+                    if (isPartiallyUsedExtractionKey(it)) {
+                        for (ItemStack ret : setPend.items) returnItemSafely(p, ret);
+                        p.sendMessage(partialKeyRejectMessage(it));
+                        return;
+                    }
                 }
                 long id = nextListingId++;
                 Listing created = new Listing(id, p.getUniqueId(), p.getName(), setPend.items.get(0).clone(),
@@ -3143,10 +3211,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private static String friendlyItemName(ItemStack item) {
+        String base;
         if (item.hasItemMeta()) {
             ItemMeta meta = item.getItemMeta();
             if (meta != null && meta.hasDisplayName()) {
-                return ChatColor.stripColor(meta.getDisplayName());
+                base = ChatColor.stripColor(meta.getDisplayName());
+                if (isPartiallyUsedExtractionKey(item)) {
+                    String tier = getExtractionKeyTier(item);
+                    int uses = getExtractionKeyUses(item);
+                    int max = getExtractionKeyMaxUses(tier);
+                    return base + " (" + uses + "/" + max + " uses)";
+                }
+                return base;
             }
         }
         String[] parts = item.getType().name().toLowerCase(Locale.ROOT).split("_");
@@ -3157,7 +3233,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 sb.append(Character.toUpperCase(parts[i].charAt(0))).append(parts[i].substring(1));
             }
         }
-        return sb.toString();
+        base = sb.toString();
+        if (isPartiallyUsedExtractionKey(item)) {
+            String tier = getExtractionKeyTier(item);
+            int uses = getExtractionKeyUses(item);
+            int max = getExtractionKeyMaxUses(tier);
+            return base + " (" + uses + "/" + max + " uses)";
+        }
+        return base;
     }
 
     private static String truncate(String s, int max) {
@@ -3178,8 +3261,54 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Models & Enums --------------------
 
+    @SuppressWarnings("deprecation")
+    private static String getExtractionKeyTier(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return null;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return null;
+        return meta.getPersistentDataContainer().get(
+            new NamespacedKey("grandlandextraction", "extract_key_tier"),
+            PersistentDataType.STRING
+        );
+    }
+
+    private static int getExtractionKeyMaxUses(String tier) {
+        return "marked".equalsIgnoreCase(tier) ? 2 : 3;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getExtractionKeyUses(ItemStack item) {
+        String tier = getExtractionKeyTier(item);
+        if (tier == null) return -1;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return getExtractionKeyMaxUses(tier);
+        Integer uses = meta.getPersistentDataContainer().get(
+            new NamespacedKey("grandlandextraction", "extract_key_uses"),
+            PersistentDataType.INTEGER
+        );
+        return uses != null ? Math.max(0, uses) : getExtractionKeyMaxUses(tier);
+    }
+
+    private static boolean isPartiallyUsedExtractionKey(ItemStack item) {
+        String tier = getExtractionKeyTier(item);
+        if (tier == null) return false;
+        return getExtractionKeyUses(item) < getExtractionKeyMaxUses(tier);
+    }
+
+    private static String partialKeyRejectMessage(ItemStack item) {
+        String tier = getExtractionKeyTier(item);
+        int uses = getExtractionKeyUses(item);
+        int max = getExtractionKeyMaxUses(tier);
+        String keyLabel = (item != null && item.hasItemMeta() && item.getItemMeta() != null && item.getItemMeta().hasDisplayName())
+            ? ChatColor.stripColor(item.getItemMeta().getDisplayName())
+            : "Extraction Key";
+        return color("&8[&6Flea Market&8] &cPartially-used &e" + keyLabel + " &7(" + uses + "/" + max
+            + " uses left) &ccannot be listed on /flea! Only full-use keys can be traded.");
+    }
+
     private boolean isFoundInRaid(ItemStack item) {
         if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return false;
+        if (isPartiallyUsedExtractionKey(item)) return false;
         ItemMeta meta = item.getItemMeta();
         if (meta == null) return false;
         org.bukkit.persistence.PersistentDataContainer pdc = meta.getPersistentDataContainer();
@@ -3473,6 +3602,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
                     p.sendMessage(color("&8[&6Flea Market&8] &cPlace at least &e2 items &cin the top row to list a set!"));
                     return;
+                }
+                for (ItemStack it : items) {
+                    if (isPartiallyUsedExtractionKey(it)) {
+                        p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                        p.sendMessage(partialKeyRejectMessage(it));
+                        return;
+                    }
                 }
                 int cap = getMaxSlotsFor(p.getUniqueId());
                 int used = countActiveListings(p.getUniqueId());
