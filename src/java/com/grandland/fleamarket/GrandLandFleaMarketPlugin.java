@@ -63,6 +63,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private Economy economy;
     private NamespacedKey uiButtonKey;
+    private NamespacedKey fleshToLeatherKey;
     private File listingsFile;
     private File tradersFile;
 
@@ -129,6 +130,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         this.uiButtonKey = new NamespacedKey(this, "flea_ui_button");
+        this.fleshToLeatherKey = new NamespacedKey(this, "rotten_flesh_to_leather");
+        Bukkit.removeRecipe(fleshToLeatherKey);
+        org.bukkit.inventory.ShapedRecipe leatherRecipe =
+            new org.bukkit.inventory.ShapedRecipe(fleshToLeatherKey, new ItemStack(Material.LEATHER, 1));
+        leatherRecipe.shape("FFF", "FFF", "FFF");
+        leatherRecipe.setIngredient('F', Material.ROTTEN_FLESH);
+        Bukkit.addRecipe(leatherRecipe);
         this.listingsFile = new File(getDataFolder(), "listings.yml");
         this.tradersFile = new File(getDataFolder(), "traders.yml");
         setupEconomyShopGUI();
@@ -2843,6 +2851,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
+        if (fleshToLeatherKey != null) {
+            p.discoverRecipe(fleshToLeatherKey);
+        }
         TraderProfile prof = traders.get(p.getUniqueId());
         int sales = prof != null ? prof.offlineSales : 0;
         double earned = prof != null ? prof.offlineEarned : 0.0;
