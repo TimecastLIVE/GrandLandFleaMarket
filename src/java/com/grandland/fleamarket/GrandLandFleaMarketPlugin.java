@@ -2194,9 +2194,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 reason = "Enchanted Gear" + (durPct < 100 ? (" (" + durPct + "% dur)") : "");
             }
         } else if (shopBuyUnit > 0.0) {
-            // Priority 2c: Standard item in /shop -> discount below live /shop buy price!
-            chosenUnit = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0));
-            reason = formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+            // Priority 2c: Standard item in /shop -> discount below live /shop buy price (and scale damaged gear)!
+            int durPct = getDurabilityPercent(stack);
+            double durMult = getUnenchantedDurabilityMultiplier(stack);
+            chosenUnit = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult;
+            reason = durPct < 100
+                ? formatPercent(shopDiscountPercent) + " below /shop (" + durPct + "% dur)"
+                : formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
         } else {
             // Priority 3: Known Extraction Keys baseline (if no /flea listing exists yet)
             double keyVal = estimateExtractionKeyValue(stack);
@@ -2214,10 +2218,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (chosenUnit > 0.0) {
             // Never auto-price above /shop buy price when /shop sells this exact item!
             if (shopBuyUnit > 0.0) {
-                double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0));
+                int durPct = (!hasAnyEnchantments(stack)) ? getDurabilityPercent(stack) : 100;
+                double durMult = (!hasAnyEnchantments(stack)) ? getUnenchantedDurabilityMultiplier(stack) : 1.0;
+                double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult;
                 if (chosenUnit > shopCap) {
                     chosenUnit = shopCap;
-                    reason = formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+                    reason = durPct < 100
+                        ? formatPercent(shopDiscountPercent) + " below /shop (" + durPct + "% dur)"
+                        : formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
                 }
             }
             // Apply anti-self-scam safety floor (never auto-list below /shop sell value after tax!)
@@ -2253,6 +2261,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         int durPct = getDurabilityPercent(item);
         double durMult = 0.35 + (0.65 * (durPct / 100.0));
         return rawTotal * durMult * getFirGearMultiplier(item);
+    }
+
+    private static double getUnenchantedDurabilityMultiplier(ItemStack item) {
+        int durPct = getDurabilityPercent(item);
+        if (durPct >= 100) return 1.0;
+        // Matches EconomyShopGUI's price-difference: 0.85 curve for damaged gear
+        return 0.15 + (0.85 * (durPct / 100.0));
     }
 
     private static double gearEnchantTierMultiplier(Material mat) {
@@ -2651,7 +2666,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (hasAnyEnchantments(stack)) {
             return calculateEnchantedGearValue(seller, stack, shopBuy);
         }
-        if (shopBuy > 0.0) return shopBuy;
+        if (shopBuy > 0.0) return shopBuy * getUnenchantedDurabilityMultiplier(stack);
         return estimateExtractionKeyValue(stack);
     }
 
@@ -2808,7 +2823,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private double estimateReferenceUnitPrice(OfflinePlayer seller, ItemStack stack, UUID sellerId) {
         double competing = findLowestCompetingUnitPrice(stack, sellerId);
         double shopBuy = getShopUnitBuyPrice(seller, stack);
-        double baseRef = Math.max(competing, shopBuy);
+        double scaledShopBuy = (shopBuy > 0.0 && stack.getType() != Material.ENCHANTED_BOOK
+            && !hasAnyEnchantments(stack) && getCustomXpBottleAmount(stack) <= 0)
+            ? shopBuy * getUnenchantedDurabilityMultiplier(stack)
+            : shopBuy;
+        double baseRef = Math.max(competing, scaledShopBuy);
         if (baseRef > 0.0 && stack.getType() != Material.ENCHANTED_BOOK && !hasAnyEnchantments(stack) && getCustomXpBottleAmount(stack) <= 0) {
             return baseRef;
         }

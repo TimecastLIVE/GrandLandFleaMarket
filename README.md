@@ -1,4 +1,4 @@
-# GrandLandFleaMarket (`v1.8.6`)
+# GrandLandFleaMarket (`v1.8.7`)
 
 Tarkov-style **persistent, property-backed Player Flea Market** for Paper (`1.21+` / `26.2+`, pure Java 17 / Paper API + Vault + GriefDefender, zero NMS).
 
