@@ -110,6 +110,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private final Map<UUID, GuiState> pendingSearch = new ConcurrentHashMap<>();
     private final Map<UUID, PendingCustomPrice> pendingCustomPrices = new ConcurrentHashMap<>();
     private final Map<UUID, PendingCustomBuy> pendingCustomBuys = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingSetPrice> pendingSetPrices = new ConcurrentHashMap<>();
 
     // Short 15-second cache of property ownership (UUID -> hasActiveProperty)
     private final Map<UUID, Long> propCacheTime = new HashMap<>();
@@ -186,6 +187,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
         pendingCustomPrices.clear();
+        for (Map.Entry<UUID, PendingSetPrice> e : pendingSetPrices.entrySet()) {
+            for (ItemStack it : e.getValue().items) {
+                if (it != null && it.getType() != Material.AIR) {
+                    pickupBoxes.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(it.clone());
+                }
+            }
+        }
+        pendingSetPrices.clear();
         saveData();
     }
 
@@ -393,7 +402,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 return true;
             }
             if (args.length < 2) {
-                p.sendMessage(color("&8[&6Flea Market&8] &eUsage: /flea sellset <price> [set name]"));
+                openBundleSellGui(p, 0.0, null, null);
                 return true;
             }
             handleSellSetCommand(p, args);
@@ -655,9 +664,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         int used = countActiveListings(p.getUniqueId());
         boolean ownsProp = hasActiveProperty(p.getUniqueId());
         gui.setItem(49, makeButton(Material.EMERALD,
-            "&a&lBulk Sell Items &8(&6★ Rep " + rep + "&8)",
+            "&a&lSell Items / Sets &8(&6★ Rep " + rep + "&8)",
             Arrays.asList(
-                "&eClick to open the Bulk Auto-Price Sell GUI!",
+                "&eLeft-Click: &aBulk Auto-Price Sell GUI",
+                "&eRight-Click: &dSell Anything as a Set (2–9 items)",
                 "&7Auto-undercuts /flea & /shop (with anti-scam floor)",
                 "&8&m------------------------",
                 "&7Listing Slots: &e" + used + " / " + (cap >= 100000 ? "Unlimited" : String.valueOf(cap)),
@@ -1022,7 +1032,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.sendMessage(color("&cYou don't have permission to list items on the Flea Market."));
                 return;
             }
-            Bukkit.getScheduler().runTask(this, () -> openSellDropGui(p, null));
+            if (event.isRightClick()) {
+                Bukkit.getScheduler().runTask(this, () -> openBundleSellGui(p, 0.0, null, null));
+            } else {
+                Bukkit.getScheduler().runTask(this, () -> openSellDropGui(p, null));
+            }
             return;
         }
         if (slot == 50) {
@@ -1473,6 +1487,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&7the Price Review screen where you can",
                 "&7tweak any price before listing!"
             )));
+        gui.setItem(53, makeButton(Material.ENDER_CHEST, "&d&l✦ Sell as a Set / Bundle",
+            Arrays.asList(
+                "&7Sell any &e2–9 items &7above together",
+                "&7as one atomic listing (cannot be split)!",
+                "&aAuto-detects armor set names!",
+                "&6All ✔ Found in Raid = 0% sale tax!"
+            )));
 
         p.openInventory(gui);
     }
@@ -1693,6 +1714,26 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
                 p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.2f);
                 Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, entries));
+                return;
+            }
+            if (raw == 53) {
+                List<ItemStack> items = new ArrayList<>();
+                for (int i = 0; i < PAGE_SIZE; i++) {
+                    ItemStack it = top.getItem(i);
+                    if (it != null && it.getType() != Material.AIR && !isUiButton(it)) {
+                        items.add(it.clone());
+                    }
+                }
+                if (items.size() > 9) {
+                    p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                    p.sendMessage(color("&8[&6Flea Market&8] &cSets support up to &e9 items &cmax — remove extra items first!"));
+                    return;
+                }
+                holder.consumed = true;
+                for (int i = 0; i < PAGE_SIZE; i++) top.setItem(i, null);
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.2f);
+                Bukkit.getScheduler().runTask(this, () -> openBundleSellGui(p, 0.0, null, items));
+                return;
             }
         }
     }
@@ -1904,6 +1945,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             for (ReviewEntry e : pend.entries) {
                 if (e != null && e.item != null && e.item.getType() != Material.AIR) {
                     pickupBoxes.computeIfAbsent(p.getUniqueId(), k -> new ArrayList<>()).add(e.item.clone());
+                }
+            }
+            saveData();
+        }
+        PendingSetPrice setPend = pendingSetPrices.remove(p.getUniqueId());
+        if (setPend != null) {
+            for (ItemStack it : setPend.items) {
+                if (it != null && it.getType() != Material.AIR) {
+                    pickupBoxes.computeIfAbsent(p.getUniqueId(), k -> new ArrayList<>()).add(it.clone());
                 }
             }
             saveData();
@@ -2261,6 +2311,52 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.LOWEST)
     public void onChatSearch(AsyncPlayerChatEvent event) {
         Player p = event.getPlayer();
+
+        PendingSetPrice setPend = pendingSetPrices.remove(p.getUniqueId());
+        if (setPend != null) {
+            event.setCancelled(true);
+            String msg = event.getMessage().trim();
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (msg.equalsIgnoreCase("cancel")) {
+                    for (ItemStack it : setPend.items) returnItemSafely(p, it);
+                    p.sendMessage(color("&8[&6Flea Market&8] &eSet listing cancelled — all items returned safely."));
+                    return;
+                }
+                double parsed = parsePrice(msg);
+                if (parsed < minPrice || parsed > maxPrice) {
+                    pendingSetPrices.put(p.getUniqueId(), setPend);
+                    p.sendMessage(color("&8[&6Flea Market&8] &cInvalid price — type a number between &e"
+                        + formatMoney(minPrice) + " &cand &e" + formatMoney(maxPrice) + " &c(or &fcancel&c):"));
+                    return;
+                }
+                int cap = getMaxSlotsFor(p.getUniqueId());
+                int used = countActiveListings(p.getUniqueId());
+                if (used >= cap) {
+                    for (ItemStack it : setPend.items) returnItemSafely(p, it);
+                    p.sendMessage(color("&8[&6Flea Market&8] &cListing slot cap reached — all items returned safely."));
+                    return;
+                }
+                if (listingFeePercent > 0.0) {
+                    double fee = round2(parsed * (listingFeePercent / 100.0));
+                    if (fee > 0.0 && !economy.has(p, fee)) {
+                        pendingSetPrices.put(p.getUniqueId(), setPend);
+                        p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the listing fee (or type &fcancel&c):"));
+                        return;
+                    }
+                    if (fee > 0.0) economy.withdrawPlayer(p, fee);
+                }
+                long id = nextListingId++;
+                Listing created = new Listing(id, p.getUniqueId(), p.getName(), setPend.items.get(0).clone(),
+                    round2(parsed), System.currentTimeMillis(), setPend.items, setPend.title);
+                listings.put(id, created);
+                saveData();
+                p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+                String firNote = isListingFoundInRaid(created) ? " &a(0% FiR Tax!)" : "";
+                p.sendMessage(color("&8[&6Flea Market&8] &aListed Set &d" + setPend.title + " &8(" + setPend.items.size()
+                    + " items) &afor &e" + formatMoney(parsed) + firNote + "&a!"));
+            });
+            return;
+        }
 
         PendingCustomPrice custom = pendingCustomPrices.remove(p.getUniqueId());
         if (custom != null) {
@@ -2980,16 +3076,6 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private void handleSellSetCommand(Player p, String[] args) {
-        if (requireProperty && !hasActiveProperty(p.getUniqueId())) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cYou must own an active land claim to list sets on the Flea Market!"));
-            return;
-        }
-        int cap = getMaxSlotsFor(p.getUniqueId());
-        int used = countActiveListings(p.getUniqueId());
-        if (used >= cap) {
-            p.sendMessage(color("&8[&6Flea Market&8] &cYou've reached your listing slot cap (&e" + used + "/" + cap + "&c)!"));
-            return;
-        }
         double price = parsePrice(args[1]);
         if (price < minPrice || price > maxPrice) {
             p.sendMessage(color("&8[&6Flea Market&8] &cPrice must be between &e" + formatMoney(minPrice) + " &cand &e" + formatMoney(maxPrice) + "&c."));
@@ -2999,10 +3085,42 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             ? String.join(" ", Arrays.copyOfRange(args, 2, args.length)).trim()
             : null;
         if (customTitle != null && customTitle.length() > 36) customTitle = customTitle.substring(0, 36).trim();
+        openBundleSellGui(p, round2(price), customTitle, null);
+    }
 
-        BundleSellHolder holder = new BundleSellHolder(round2(price), customTitle);
-        Inventory gui = Bukkit.createInventory(holder, 27, color("&d&lList Item Set &8(" + formatMoney(price) + ")"));
+    private void openBundleSellGui(Player p, double prePrice, String customTitle, List<ItemStack> prefill) {
+        if (requireProperty && !hasActiveProperty(p.getUniqueId())) {
+            if (prefill != null) {
+                for (ItemStack it : prefill) returnItemSafely(p, it);
+            }
+            p.sendMessage(color("&8[&6Flea Market&8] &cYou must own an active land claim to list sets on the Flea Market!"));
+            return;
+        }
+        int cap = getMaxSlotsFor(p.getUniqueId());
+        int used = countActiveListings(p.getUniqueId());
+        if (used >= cap) {
+            if (prefill != null) {
+                for (ItemStack it : prefill) returnItemSafely(p, it);
+            }
+            p.sendMessage(color("&8[&6Flea Market&8] &cYou've reached your listing slot cap (&e" + used + "/" + cap + "&c)!"));
+            return;
+        }
+
+        boolean hasPrePrice = prePrice > 0.0;
+        BundleSellHolder holder = new BundleSellHolder(hasPrePrice ? round2(prePrice) : 0.0, customTitle);
+        String guiTitle = hasPrePrice ? "&d&lList Item Set &8(" + formatMoney(prePrice) + ")" : "&d&lList Item Set &8(2–9 Items)";
+        Inventory gui = Bukkit.createInventory(holder, 27, color(guiTitle));
         holder.gui = gui;
+
+        if (prefill != null) {
+            int slot = 0;
+            for (ItemStack it : prefill) {
+                if (slot >= 9) break;
+                if (it != null && it.getType() != Material.AIR) {
+                    gui.setItem(slot++, it.clone());
+                }
+            }
+        }
 
         ItemStack glass = makeButton(Material.GRAY_STAINED_GLASS_PANE, "&8 ", Collections.emptyList());
         for (int i = 9; i < 27; i++) gui.setItem(i, glass);
@@ -3011,14 +3129,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Collections.singletonList("&7Close without listing and get all items back")));
         gui.setItem(22, makeButton(Material.PAPER, "&d&lAtomic Set Listing",
             Arrays.asList(
-                "&7Drop &e2–9 items &7in the top row!",
-                "&7Total Set Price: &a" + formatMoney(price),
+                "&7Drop ANY &e2–9 items &7in the top row!",
+                "&7Total Set Price: " + (hasPrePrice ? "&a" + formatMoney(prePrice) : "&eTyped in chat after confirm"),
                 "&7Title: &f" + (customTitle != null && !customTitle.isEmpty() ? customTitle : "&8(Auto-detected)"),
                 "&aSold together — buyers cannot split!",
                 "&6All ✔ Found in Raid = 0% sale tax!"
             )));
-        gui.setItem(24, makeButton(Material.EMERALD_BLOCK, "&a&lConfirm & List Set",
-            Arrays.asList("&7List all items in the top row", "&7as a single bundle for &a" + formatMoney(price))));
+        gui.setItem(24, makeButton(Material.EMERALD_BLOCK,
+            hasPrePrice ? "&a&lConfirm & List Set" : "&a&lConfirm & Enter Price in Chat",
+            Arrays.asList(
+                "&7List all items in the top row",
+                hasPrePrice ? "&7as a single bundle for &a" + formatMoney(prePrice) : "&7as a single atomic set bundle!"
+            )));
 
         p.openInventory(gui);
     }
@@ -3078,6 +3200,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 holder.consumed = true;
                 for (int i = 0; i < 9; i++) top.setItem(i, null);
 
+                if (holder.price <= 0.0) {
+                    pendingSetPrices.put(p.getUniqueId(), new PendingSetPrice(items, title));
+                    p.closeInventory();
+                    p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.2f);
+                    p.sendMessage(color("&8[&6Flea Market&8] &eType the total price for &d" + title
+                        + " &8(" + items.size() + " items) &e(e.g. &f50000&e or &f50k&e, or type &fcancel&e):"));
+                    return;
+                }
+
                 long id = nextListingId++;
                 Listing created = new Listing(id, p.getUniqueId(), p.getName(), items.get(0).clone(),
                     holder.price, System.currentTimeMillis(), items, title);
@@ -3093,6 +3224,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private String detectBundleTitle(List<ItemStack> items) {
+        // 1. Check Extraction Raid Set PDC
         NamespacedKey setKey = new NamespacedKey("grandlandextraction", "fir_set");
         for (ItemStack it : items) {
             if (it == null || !it.hasItemMeta()) continue;
@@ -3108,7 +3240,39 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (sb.length() > 0) return sb.append(" Set").toString();
             }
         }
-        return friendlyItemName(items.get(0)) + " Set";
+        // 2. Auto-detect vanilla/custom Armor Sets (2+ armor pieces)
+        int armorCount = 0;
+        String sharedMat = null;
+        boolean sameMat = true;
+        for (ItemStack it : items) {
+            if (it == null) continue;
+            String name = it.getType().name();
+            boolean isArmor = name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE")
+                || name.endsWith("_LEGGINGS") || name.endsWith("_BOOTS");
+            if (!isArmor) continue;
+            armorCount++;
+            String prefix = name.substring(0, name.indexOf('_'));
+            if (sharedMat == null) sharedMat = prefix;
+            else if (!sharedMat.equals(prefix)) sameMat = false;
+        }
+        if (armorCount >= 2) {
+            if (sameMat && sharedMat != null) {
+                String pretty = switch (sharedMat) {
+                    case "NETHERITE" -> "Netherite";
+                    case "DIAMOND" -> "Diamond";
+                    case "IRON" -> "Iron";
+                    case "GOLDEN" -> "Gold";
+                    case "CHAINMAIL" -> "Chainmail";
+                    case "LEATHER" -> "Leather";
+                    case "TURTLE" -> "Turtle";
+                    default -> sharedMat.charAt(0) + sharedMat.substring(1).toLowerCase(Locale.ROOT);
+                };
+                return pretty + " Armor Set";
+            }
+            return "Armor Set";
+        }
+        // 3. Generic bundle of anything
+        return friendlyItemName(items.get(0)) + " Bundle";
     }
 
     private ItemStack buildBundleListingDisplayItem(Listing l, Player viewer, boolean myListingsOnly) {
@@ -3269,6 +3433,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             p.sendMessage(color("&8[&6Flea Market&8] &aBought set &d" + title + " &8(" + l.bundleItems.size()
                 + " items) &afor &e" + formatMoney(l.price) + "&a!"));
             Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, holder.returnState));
+        }
+    }
+
+    private static final class PendingSetPrice {
+        final List<ItemStack> items;
+        final String title;
+
+        PendingSetPrice(List<ItemStack> items, String title) {
+            this.items = items;
+            this.title = title;
         }
     }
 
