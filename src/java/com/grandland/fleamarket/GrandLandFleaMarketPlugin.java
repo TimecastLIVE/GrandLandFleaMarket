@@ -2187,13 +2187,36 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0))
             : estimateGearBaseMaterialValue(item.getType());
 
-        double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false) * 0.75;
+        double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false) * gearEnchantTierMultiplier(item.getType());
         double rawTotal = baseItemVal + enchVal;
 
         // Scale by remaining durability (35% floor + 65% durability ratio)
         int durPct = getDurabilityPercent(item);
         double durMult = 0.35 + (0.65 * (durPct / 100.0));
         return rawTotal * durMult;
+    }
+
+    private static double gearEnchantTierMultiplier(Material mat) {
+        String n = mat.name();
+        if (n.startsWith("NETHERITE_")
+                || mat == Material.BOW
+                || mat == Material.CROSSBOW
+                || mat == Material.TRIDENT
+                || mat == Material.ELYTRA
+                || n.equals("MACE")
+                || n.endsWith("_SPEAR")) {
+            return 0.85;
+        }
+        if (n.startsWith("DIAMOND_")
+                || mat == Material.TURTLE_HELMET
+                || mat == Material.SHIELD
+                || mat == Material.FISHING_ROD) {
+            return 0.70;
+        }
+        if (n.startsWith("IRON_")) {
+            return 0.25;
+        }
+        return 0.15;
     }
 
     private double lookupSingleEnchantShopPrice(OfflinePlayer p, Enchantment ench, int level) {
