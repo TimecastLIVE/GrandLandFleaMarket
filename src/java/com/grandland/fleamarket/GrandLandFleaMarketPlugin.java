@@ -2630,7 +2630,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         // 3. Undercut vs real supply-share market low (with >20% bait-drop guard)
         if (lowestOther > 0.0 && curUnit > lowestOther + 0.009) {
-            double target = Math.max(minPrice, Math.min(maxPrice, round2(lowestOther * qty)));
+            double target = calculateAutoPrice(p, l.item).price;
             if (safeFloorUnit > 0.0) target = Math.max(target, round2(safeFloorUnit * qty));
             if (target < l.price * 0.80) {
                 return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
