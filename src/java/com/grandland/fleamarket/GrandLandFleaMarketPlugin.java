@@ -1711,13 +1711,24 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 lore.add(color("&c&lNEEDS MANUAL PRICE &8(Not in /flea or /shop)"));
             }
             lore.add(color("&7Source: &b" + e.reason));
-            if (e.shopBuyTotal > 0.0) {
-                double shopUnit = e.shopBuyTotal / Math.max(1, e.item.getAmount());
-                lore.add(color("&7/shop Price: &f" + formatMoney(e.shopBuyTotal)
-                    + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(shopUnit) + "/ea)") : "")));
-                if (e.price > e.shopBuyTotal + 0.005) {
-                    lore.add(color("&c&l⚠ WARNING: Higher than /shop (" + formatMoney(e.shopBuyTotal) + ")!"));
+            if (e.shopBuyTotal > 0.0 || e.shopSellTotal > 0.0) {
+                if (e.shopBuyTotal > 0.0) {
+                    double shopUnit = e.shopBuyTotal / Math.max(1, e.item.getAmount());
+                    lore.add(color("&7/vendor Buy: &f" + formatMoney(e.shopBuyTotal)
+                        + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(shopUnit) + "/ea)") : "")));
+                    if (e.price > e.shopBuyTotal + 0.005) {
+                        lore.add(color("&c&l⚠ WARNING: Higher than /vendor (" + formatMoney(e.shopBuyTotal) + ")!"));
+                    }
                 }
+                if (e.shopSellTotal > 0.0) {
+                    double sellUnit = e.shopSellTotal / Math.max(1, e.item.getAmount());
+                    lore.add(color("&7/vendor Sell: &f" + formatMoney(e.shopSellTotal)
+                        + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(sellUnit) + "/ea)") : "")));
+                }
+            } else if (e.item.getType() == Material.ENCHANTED_BOOK && e.suggestedPrice > 0.0) {
+                double estFull = e.suggestedPrice / Math.max(0.1, 1.0 - (shopDiscountPercent / 100.0));
+                lore.add(color("&7/vendor: &8Not bought/sold directly"));
+                lore.add(color("&7Est. Book Value: &f~" + formatMoney(roundCleanPrice(estFull)) + " &8(lvl-scaled)"));
             }
             if (e.shopSellTotal > 0.0) {
                 double effectiveTax = isFoundInRaid(e.item) ? 0.0 : saleTaxPercent;
@@ -1728,7 +1739,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     lore.add(color("&6⚠ Protected above /sell (" + formatMoney(e.shopSellTotal) + ")"));
                 }
             } else if (e.suggestedPrice > 0.0 && e.price > 0.0 && e.price < e.suggestedPrice * 0.70) {
-                lore.add(color("&c&l⚠ WARNING: Way below market (" + formatMoney(e.suggestedPrice) + ")!"));
+                lore.add(color("&c&l⚠ WARNING: Way below est. value (" + formatMoney(e.suggestedPrice) + ")!"));
             }
             double overpriceRef = Math.max(e.suggestedPrice, e.shopBuyTotal);
             if (overpriceRef > 0.0 && e.price > overpriceRef * overpriceMultiplier) {
