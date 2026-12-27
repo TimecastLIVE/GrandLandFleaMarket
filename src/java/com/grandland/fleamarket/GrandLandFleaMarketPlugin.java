@@ -2106,6 +2106,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     // -------------------- Smart Auto-Pricing Engine (WoW Auctionator Style) --------------------
 
     private ReviewEntry calculateAutoPrice(Player p, ItemStack stack) {
+        return calculateAutoPrice(p, stack, false);
+    }
+
+    private ReviewEntry calculateAutoPrice(Player p, ItemStack stack, boolean ignoreOwnListings) {
         int qty = Math.max(1, stack.getAmount());
         double shopBuyUnit = getShopUnitBuyPrice(p, stack);
         double shopBuyTotal = shopBuyUnit > 0.0 ? round2(shopBuyUnit * qty) : -1.0;
@@ -2157,7 +2161,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 chosenUnit = Math.max(0.01, lowestOtherUnit - cut);
                 reason = "Undercut " + lowestOther.sellerName + " (" + formatMoney(lowestOtherUnit) + "/ea)";
             }
-        } else if (lowestOwnUnit < Double.MAX_VALUE) {
+        } else if (!ignoreOwnListings && lowestOwnUnit < Double.MAX_VALUE) {
             // Never undercut your own listing — match your own unit price!
             chosenUnit = lowestOwnUnit;
             reason = "Matching your listing (" + formatMoney(lowestOwnUnit) + "/ea)";
@@ -2729,7 +2733,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         // 2. Overpriced (>2x reference)
         if (refUnit > 0.0 && curUnit > refUnit * overpriceMultiplier) {
-            ReviewEntry calc = calculateAutoPrice(p, l.item);
+            ReviewEntry calc = calculateAutoPrice(p, l.item, true);
             return new AuditResult(AuditStatus.OVERPRICED, calc.price, lowestOther, "Overpriced (>2x market)");
         }
 
