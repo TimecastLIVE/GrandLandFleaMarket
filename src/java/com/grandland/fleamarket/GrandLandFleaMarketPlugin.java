@@ -2749,26 +2749,31 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         // 2. Overpriced (>2x reference)
         if (refUnit > 0.0 && curUnit > refUnit * overpriceMultiplier) {
             ReviewEntry calc = calculateAutoPrice(p, l.item, true);
-            return new AuditResult(AuditStatus.OVERPRICED, calc.price, lowestOther, "Overpriced (>2x market)");
+            if (calc.price > 0.0 && calc.price < l.price - 0.009) {
+                return new AuditResult(AuditStatus.OVERPRICED, calc.price, lowestOther, "Overpriced (>2x market)");
+            }
         }
 
         // 3. Undercut vs real supply-share market low (with >20% bait-drop guard)
         if (lowestOther > 0.0 && curUnit > lowestOther + 0.009) {
             double target = calculateAutoPrice(p, l.item).price;
             if (safeFloorUnit > 0.0) target = Math.max(target, round2(safeFloorUnit * qty));
-            if (target < l.price * 0.80) {
-                return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
-                    "Drop >20% vs " + formatMoney(lowestOther) + "/ea (possible bait)");
+            if (target > 0.0 && target < l.price - 0.009) {
+                if (target < l.price * 0.80) {
+                    return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
+                        "Drop >20% vs " + formatMoney(lowestOther) + "/ea (possible bait)");
+                }
+                return new AuditResult(AuditStatus.UNDERCUT, target, lowestOther,
+                    "Undercut (low " + formatMoney(lowestOther) + "/ea)");
             }
-            return new AuditResult(AuditStatus.UNDERCUT, target, lowestOther,
-                "Undercut (low " + formatMoney(lowestOther) + "/ea)");
         }
 
         // 4. Safe upward bump when cheaper supply sold out (>15% below next real seller, capped below /vendor buy)
         if (lowestOther > 0.0 && curUnit < lowestOther * 0.85) {
             double shopBuyUnit = getShopUnitBuyPrice(p, l.item);
+            double durMult = (!hasAnyEnchantments(l.item)) ? getUnenchantedDurabilityMultiplier(l.item) : 1.0;
             double capUnit = shopBuyUnit > 0.0
-                ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0))
+                ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult
                 : lowestOther;
             double targetUnit = Math.min(lowestOther, capUnit);
             if (targetUnit > curUnit + 0.01) {
