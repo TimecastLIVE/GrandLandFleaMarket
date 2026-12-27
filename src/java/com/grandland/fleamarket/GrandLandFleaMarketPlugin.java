@@ -1736,7 +1736,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (e.price > 0.0 && net < e.shopSellTotal) {
                     lore.add(color("&c&l⚠ WARNING: Less than /sell (" + formatMoney(e.shopSellTotal) + ")!"));
                 } else if (e.clampedToFloor) {
-                    lore.add(color("&6⚠ Protected above /sell (" + formatMoney(e.shopSellTotal) + ")"));
+                    lore.add(color("&e✔ Protected above /sell (" + formatMoney(e.shopSellTotal) + ")"));
                 }
             } else if (e.suggestedPrice > 0.0 && e.price > 0.0 && e.price < e.suggestedPrice * 0.70) {
                 lore.add(color("&c&l⚠ WARNING: Way below est. value (" + formatMoney(e.suggestedPrice) + ")!"));
