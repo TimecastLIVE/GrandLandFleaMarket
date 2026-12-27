@@ -111,6 +111,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private final Map<UUID, PendingCustomPrice> pendingCustomPrices = new ConcurrentHashMap<>();
     private final Map<UUID, PendingCustomBuy> pendingCustomBuys = new ConcurrentHashMap<>();
     private final Map<UUID, PendingSetPrice> pendingSetPrices = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingListingEdit> pendingListingEdits = new ConcurrentHashMap<>();
 
     // Short 15-second cache of property ownership (UUID -> hasActiveProperty)
     private final Map<UUID, Long> propCacheTime = new HashMap<>();
@@ -195,6 +196,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
         pendingSetPrices.clear();
+        pendingListingEdits.clear();
         saveData();
     }
 
@@ -687,13 +689,30 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Collections.singletonList("&7Click to collect returned/cancelled items")));
 
         if (state.myListingsOnly) {
+            int cntUndercut = 0, cntBump = 0, cntOverStale = 0, cntBait = 0;
+            for (Listing ml : filtered) {
+                if (ml.isBundle()) continue;
+                AuditResult ar = auditListing(p, ml);
+                switch (ar.status) {
+                    case UNDERCUT -> cntUndercut++;
+                    case BUMP_SELL_FLOOR, BUMP_MARKET_ROSE -> cntBump++;
+                    case OVERPRICED, STALE -> cntOverStale++;
+                    case BAIT_SKIP -> cntBait++;
+                    default -> {}
+                }
+            }
+            List<String> repriceLore = new ArrayList<>();
+            repriceLore.add("&7Undercut: " + (cntUndercut > 0 ? "&e" + cntUndercut : "&80")
+                + " &8| &7Bump Up \u25B2: " + (cntBump > 0 ? "&a" + cntBump : "&80"));
+            repriceLore.add("&7Over/Stale: " + (cntOverStale > 0 ? "&6" + cntOverStale : "&80")
+                + " &8| &7Manual Review: " + (cntBait > 0 ? "&c" + cntBait : "&80"));
+            repriceLore.add("&8&m------------------------");
+            repriceLore.add("&eLeft-Click: &aAuto-Fix Safe Listings");
+            repriceLore.add("&eRight-Click: &bPrint Full Audit in Chat");
+            repriceLore.add("&8(Ignores <5% tiny stock & >20% bait drops!)");
             gui.setItem(52, makeButton(Material.GOLD_BLOCK,
-                "&e&l↻ Auto-Reprice Undercut / Stale",
-                Arrays.asList(
-                    "&7Reprices all of your undercut or overpriced",
-                    "&7listings to current live /flea & /shop auto-prices!",
-                    "&8(Fairly priced listings stay untouched)"
-                )));
+                "&e&l\u21BB Price Audit & Smart Reprice",
+                repriceLore));
         } else if (!state.itemFilterSig.isEmpty()) {
             gui.setItem(52, makeButton(Material.OAK_DOOR,
                 "&e← Back to All Items",
@@ -951,25 +970,39 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     lore.add(color("&cPAUSED — Claim land to re-activate!"));
                 }
                 if (myListingsOnly) {
-                    // Show undercut / stale overpriced status badges right in /flea my!
-                    double myUnit = next.price / Math.max(1, next.item.getAmount());
-                    double lowestOther = findLowestCompetingUnitPrice(next.item, viewer.getUniqueId());
-                    if (lowestOther > 0.0 && myUnit > lowestOther + 0.009) {
-                        lore.add(color("&e⚠ Undercut! &7Lowest is &a" + formatMoney(lowestOther) + "/ea"));
-                    }
-                    long ageDays = (System.currentTimeMillis() - next.createdAtMs) / 86_400_000L;
-                    double refUnit = estimateReferenceUnitPrice(viewer, next.item, next.seller);
-                    if (refUnit > 0.0 && myUnit > refUnit * overpriceMultiplier) {
-                        long daysLeft = Math.max(0L, overpriceReturnDays - ageDays);
-                        if (ageDays >= staleWarnDays) {
-                            lore.add(color("&c⚠ Overpriced (" + ageDays + "d old) — returns in " + daysLeft + "d!"));
-                        } else {
-                            lore.add(color("&6⚠ Priced >" + formatPercent(overpriceMultiplier * 100.0) + " of market"));
+                    AuditResult ar = auditListing(viewer, next);
+                    switch (ar.status) {
+                        case BUMP_SELL_FLOOR -> {
+                            lore.add(color("&a\u25B2 Below /sell Floor! &7Suggest: &e" + formatMoney(ar.suggestedTotal)));
                         }
+                        case BUMP_MARKET_ROSE -> {
+                            lore.add(color("&a\u25B2 Underpriced! &7Market rose — suggest: &e" + formatMoney(ar.suggestedTotal)));
+                        }
+                        case UNDERCUT -> {
+                            lore.add(color("&e\u26A0 Undercut! &7Real low: &a" + formatMoney(ar.marketUnit) + "/ea"));
+                        }
+                        case BAIT_SKIP -> {
+                            lore.add(color("&c\u26A0 Bait Alert! &7Drop >20% — review manually!"));
+                        }
+                        case OVERPRICED -> {
+                            long ageDays = (System.currentTimeMillis() - next.createdAtMs) / 86_400_000L;
+                            long daysLeft = Math.max(0L, overpriceReturnDays - ageDays);
+                            if (ageDays >= staleWarnDays) {
+                                lore.add(color("&c\u26A0 Overpriced (" + ageDays + "d old) — returns in " + daysLeft + "d!"));
+                            } else {
+                                lore.add(color("&6\u26A0 Overpriced (>2x market)"));
+                            }
+                        }
+                        case STALE -> {
+                            long ageDays = (System.currentTimeMillis() - next.createdAtMs) / 86_400_000L;
+                            lore.add(color("&6\u26A0 Stale (" + ageDays + "d unsold) — suggest: &e" + formatMoney(ar.suggestedTotal)));
+                        }
+                        default -> lore.add(color("&a\u2714 Competitively Priced"));
                     }
-                    lore.add(color("&cClick to Cancel & Reclaim"));
+                    lore.add(color("&eRight-Click: &fEdit Price Manually"));
+                    lore.add(color("&cLeft-Click: &7Cancel & Reclaim"));
                 } else {
-                    lore.add(color("&7Your Listing &8(Cancel in /flea my)"));
+                    lore.add(color("&7Your Listing &8(Cancel/Edit in /flea my)"));
                 }
             } else {
                 if (buyableStock > 1 && maxStack > 1) {
@@ -1054,7 +1087,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
         if (slot == 52) {
             if (st.myListingsOnly) {
-                repriceUndercutAndStaleListings(p, st);
+                if (event.isRightClick()) {
+                    printPriceAuditReport(p);
+                } else {
+                    repriceUndercutAndStaleListings(p, st);
+                }
             } else if (!st.itemFilterSig.isEmpty()) {
                 st.itemFilterSig = "";
                 st.itemFilterLabel = "";
@@ -1126,6 +1163,21 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
         boolean adminRemove = !isOwner && p.hasPermission("grandlandfleamarket.admin") && event.isShiftClick() && event.isRightClick();
+        if (isOwner && st.myListingsOnly && event.isRightClick()) {
+            AuditResult ar = auditListing(p, l);
+            pendingListingEdits.put(p.getUniqueId(), new PendingListingEdit(listingId, st));
+            final Listing editRef = l;
+            Bukkit.getScheduler().runTask(this, () -> {
+                p.closeInventory();
+                p.sendMessage(color("&8[&6Flea Market&8] &eType new TOTAL price for &f"
+                    + editRef.item.getAmount() + "x " + friendlyItemName(editRef.item)
+                    + " &7(current: &a" + formatMoney(editRef.price) + "&7"
+                    + (ar.suggestedTotal > 0.0 && Math.abs(ar.suggestedTotal - editRef.price) >= 0.01
+                        ? ", suggested: &e" + formatMoney(ar.suggestedTotal) + "&7" : "")
+                    + ", or type &fcancel&7):"));
+            });
+            return;
+        }
         if (isOwner || adminRemove) {
             listings.remove(listingId);
             if (isOwner && p.getInventory().firstEmpty() != -1) {
@@ -1944,6 +1996,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         Player p = event.getPlayer();
         pendingSearch.remove(p.getUniqueId());
         pendingCustomBuys.remove(p.getUniqueId());
+        pendingListingEdits.remove(p.getUniqueId());
         PendingCustomPrice pend = pendingCustomPrices.remove(p.getUniqueId());
         if (pend != null) {
             for (ReviewEntry e : pend.entries) {
@@ -2325,6 +2378,38 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     public void onChatSearch(AsyncPlayerChatEvent event) {
         Player p = event.getPlayer();
 
+        PendingListingEdit editPend = pendingListingEdits.remove(p.getUniqueId());
+        if (editPend != null) {
+            event.setCancelled(true);
+            String msg = event.getMessage().trim();
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (!msg.equalsIgnoreCase("cancel")) {
+                    Listing l = listings.get(editPend.listingId);
+                    if (l == null || !l.seller.equals(p.getUniqueId())) {
+                        p.sendMessage(color("&8[&6Flea Market&8] &cThat listing is no longer active."));
+                    } else {
+                        double parsed = parsePrice(msg);
+                        if (parsed < minPrice || parsed > maxPrice) {
+                            pendingListingEdits.put(p.getUniqueId(), editPend);
+                            p.sendMessage(color("&8[&6Flea Market&8] &cInvalid price — type a number between &e"
+                                + formatMoney(minPrice) + " &cand &e" + formatMoney(maxPrice) + " &c(or &fcancel&c):"));
+                            return;
+                        }
+                        double oldPrice = l.price;
+                        l.price = round2(parsed);
+                        l.createdAtMs = System.currentTimeMillis();
+                        saveData();
+                        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+                        p.sendMessage(color("&8[&6Flea Market&8] &aUpdated &f" + l.item.getAmount() + "x "
+                            + friendlyItemName(l.item) + " &afrom &7" + formatMoney(oldPrice)
+                            + " &a\u2192 &e" + formatMoney(l.price) + "&a!"));
+                    }
+                }
+                openMarketGui(p, editPend.returnState);
+            });
+            return;
+        }
+
         PendingSetPrice setPend = pendingSetPrices.remove(p.getUniqueId());
         if (setPend != null) {
             event.setCancelled(true);
@@ -2456,16 +2541,151 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private double findLowestCompetingUnitPrice(ItemStack item, UUID excludeSeller) {
         String sig = itemSignature(item);
         double baselineUnit = estimateBaselineUnitPrice(Bukkit.getOfflinePlayer(excludeSeller), item);
-        double best = Double.MAX_VALUE;
+        int totalMarketQty = 0;
+        int ownQty = 0;
+        Map<Double, Integer> tierQty = new TreeMap<>();
+        double lowestRawNonBait = Double.MAX_VALUE;
+
         for (Listing l : listings.values()) {
-            if (l.isBundle() || l.seller.equals(excludeSeller)) continue;
+            if (l.isBundle()) continue;
             if (requireProperty && !hasActiveProperty(l.seller)) continue;
             if (!sig.equals(itemSignature(l.item))) continue;
-            double u = l.price / Math.max(1, l.item.getAmount());
+            int amt = Math.max(1, l.item.getAmount());
+            totalMarketQty += amt;
+            if (l.seller.equals(excludeSeller)) {
+                ownQty += amt;
+                continue;
+            }
+            double u = round2(l.price / amt);
             if (baselineUnit > 0.0 && u < baselineUnit * 0.50) continue; // Ignore <50% bait listings!
-            if (u < best) best = u;
+            tierQty.merge(u, amt, Integer::sum);
+            if (u < lowestRawNonBait) lowestRawNonBait = u;
         }
-        return best < Double.MAX_VALUE ? best : -1.0;
+        if (tierQty.isEmpty()) return -1.0;
+
+        // Supply-share filter: ignore tiny-stock (<5%) price tiers when total market supply >= 20
+        if (totalMarketQty >= 20) {
+            int minTierQty = Math.max(2, (int) Math.ceil(totalMarketQty * 0.05));
+            for (Map.Entry<Double, Integer> e : tierQty.entrySet()) {
+                if (e.getValue() >= minTierQty) {
+                    return e.getKey();
+                }
+            }
+            // If all competing offers are tiny (<5%) and seller holds stock, ignore them as noise!
+            if (ownQty > 0) return -1.0;
+        }
+        return lowestRawNonBait < Double.MAX_VALUE ? lowestRawNonBait : -1.0;
+    }
+
+    private enum AuditStatus {
+        OK, UNDERCUT, BAIT_SKIP, BUMP_SELL_FLOOR, BUMP_MARKET_ROSE, OVERPRICED, STALE
+    }
+
+    private static final class AuditResult {
+        final AuditStatus status;
+        final double suggestedTotal;
+        final double marketUnit;
+        final String detail;
+
+        AuditResult(AuditStatus status, double suggestedTotal, double marketUnit, String detail) {
+            this.status = status;
+            this.suggestedTotal = suggestedTotal;
+            this.marketUnit = marketUnit;
+            this.detail = detail;
+        }
+    }
+
+    private AuditResult auditListing(Player p, Listing l) {
+        if (l == null || l.isBundle()) return new AuditResult(AuditStatus.OK, l != null ? l.price : 0.0, -1.0, "");
+        int qty = Math.max(1, l.item.getAmount());
+        double curUnit = l.price / qty;
+        double lowestOther = findLowestCompetingUnitPrice(l.item, p.getUniqueId());
+        double refUnit = estimateReferenceUnitPrice(p, l.item, p.getUniqueId());
+        long ageDays = (System.currentTimeMillis() - l.createdAtMs) / 86_400_000L;
+
+        // 1. Live /vendor sell-floor safety check (rank-aware!) -> bump UP to close arbitrage
+        double shopSellUnit = getShopUnitSellPrice(p, l.item);
+        double effectiveTax = isFoundInRaid(l.item) ? 0.0 : saleTaxPercent;
+        double taxKeep = Math.max(0.1, 1.0 - (effectiveTax / 100.0));
+        double safeFloorUnit = (respectShopSellFloor && shopSellUnit > 0.0)
+            ? (shopSellUnit / taxKeep) * 1.02 : -1.0;
+        if (safeFloorUnit > 0.0 && curUnit < safeFloorUnit - 0.01) {
+            return new AuditResult(AuditStatus.BUMP_SELL_FLOOR, round2(safeFloorUnit * qty), lowestOther,
+                "Below your /sell floor");
+        }
+
+        // 2. Overpriced (>2x reference)
+        if (refUnit > 0.0 && curUnit > refUnit * overpriceMultiplier) {
+            ReviewEntry calc = calculateAutoPrice(p, l.item);
+            return new AuditResult(AuditStatus.OVERPRICED, calc.price, lowestOther, "Overpriced (>2x market)");
+        }
+
+        // 3. Undercut vs real supply-share market low (with >20% bait-drop guard)
+        if (lowestOther > 0.0 && curUnit > lowestOther + 0.009) {
+            double target = Math.max(minPrice, Math.min(maxPrice, round2(lowestOther * qty)));
+            if (safeFloorUnit > 0.0) target = Math.max(target, round2(safeFloorUnit * qty));
+            if (target < l.price * 0.80) {
+                return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
+                    "Drop >20% vs " + formatMoney(lowestOther) + "/ea (possible bait)");
+            }
+            return new AuditResult(AuditStatus.UNDERCUT, target, lowestOther,
+                "Undercut (low " + formatMoney(lowestOther) + "/ea)");
+        }
+
+        // 4. Safe upward bump when cheaper supply sold out (>15% below next real seller, capped below /vendor buy)
+        if (lowestOther > 0.0 && curUnit < lowestOther * 0.85) {
+            double shopBuyUnit = getShopUnitBuyPrice(p, l.item);
+            double capUnit = shopBuyUnit > 0.0
+                ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0))
+                : lowestOther;
+            double targetUnit = Math.min(lowestOther, capUnit);
+            if (targetUnit > curUnit + 0.01) {
+                return new AuditResult(AuditStatus.BUMP_MARKET_ROSE, round2(targetUnit * qty), lowestOther,
+                    "Market rose to " + formatMoney(lowestOther) + "/ea");
+            }
+        }
+
+        // 5. Stale (unsold >= staleWarnDays)
+        if (ageDays >= staleWarnDays) {
+            ReviewEntry calc = calculateAutoPrice(p, l.item);
+            if (calc.price > 0.0 && calc.price < l.price * 0.80) {
+                return new AuditResult(AuditStatus.BAIT_SKIP, calc.price, lowestOther,
+                    "Stale (" + ageDays + "d), suggested drop >20%");
+            }
+            return new AuditResult(AuditStatus.STALE, calc.price, lowestOther,
+                "Stale (" + ageDays + "d unsold)");
+        }
+
+        return new AuditResult(AuditStatus.OK, l.price, lowestOther, "OK");
+    }
+
+    private void printPriceAuditReport(Player p) {
+        List<String> lines = new ArrayList<>();
+        int total = 0;
+        for (Listing l : listings.values()) {
+            if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
+            total++;
+            AuditResult ar = auditListing(p, l);
+            if (ar.status == AuditStatus.OK) continue;
+            String colorTag = switch (ar.status) {
+                case BUMP_SELL_FLOOR, BUMP_MARKET_ROSE -> "&a\u25B2";
+                case UNDERCUT -> "&e\u26A0";
+                case BAIT_SKIP -> "&c\u26A0";
+                default -> "&6\u26A0";
+            };
+            lines.add(color(colorTag + " &f" + l.item.getAmount() + "x " + friendlyItemName(l.item)
+                + " &7(" + formatMoney(l.price) + " \u2192 &e" + formatMoney(ar.suggestedTotal)
+                + "&7) &8— " + ar.detail));
+        }
+        p.sendMessage(color("&8&m-----------------------------------------------------"));
+        if (lines.isEmpty()) {
+            p.sendMessage(color("&a&lPrice Audit Clean! &7All " + total + " listing(s) look fairly priced."));
+        } else {
+            p.sendMessage(color("&6&lFlea Price Audit &8(" + lines.size() + " of " + total + " flagged):"));
+            for (String ln : lines) p.sendMessage(ln);
+            p.sendMessage(color("&7Tip: &eLeft-Click &7the Gold Block to auto-fix safe ones, or &eRight-Click &7any item to set its price manually!"));
+        }
+        p.sendMessage(color("&8&m-----------------------------------------------------"));
     }
 
     private double estimateReferenceUnitPrice(OfflinePlayer seller, ItemStack stack, UUID sellerId) {
@@ -2491,47 +2711,43 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private void repriceUndercutAndStaleListings(Player p, GuiState st) {
-        int repriced = 0;
-        int skippedBait = 0;
+        int downCount = 0;
+        int upCount = 0;
+        List<String> skippedNames = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (Listing l : listings.values()) {
             if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
-            double curUnit = l.price / Math.max(1, l.item.getAmount());
-            double lowestOther = findLowestCompetingUnitPrice(l.item, p.getUniqueId());
-            double refUnit = estimateReferenceUnitPrice(p, l.item, p.getUniqueId());
-            long ageDays = (now - l.createdAtMs) / 86_400_000L;
-
-            boolean isUndercut = lowestOther > 0.0 && curUnit > lowestOther + 0.009;
-            boolean isOverpriced = refUnit > 0.0 && curUnit > refUnit * overpriceMultiplier;
-            boolean isStale = ageDays >= staleWarnDays;
-
-            if (!isUndercut && !isOverpriced && !isStale) continue;
-
-            ReviewEntry calc = calculateAutoPrice(p, l.item);
-            if (calc.price >= minPrice && calc.price <= maxPrice && Math.abs(calc.price - l.price) >= 0.01) {
-                // Anti-bait guard: never silently drop a listing >20% in one click unless it was >2x overpriced
-                if (!isOverpriced && calc.price < l.price * 0.80) {
-                    skippedBait++;
-                    continue;
-                }
-                l.price = calc.price;
+            AuditResult ar = auditListing(p, l);
+            if (ar.status == AuditStatus.OK) continue;
+            if (ar.status == AuditStatus.BAIT_SKIP) {
+                skippedNames.add(l.item.getAmount() + "x " + friendlyItemName(l.item));
+                continue;
+            }
+            if (ar.suggestedTotal >= minPrice && ar.suggestedTotal <= maxPrice
+                    && Math.abs(ar.suggestedTotal - l.price) >= 0.01) {
+                if (ar.suggestedTotal > l.price) upCount++;
+                else downCount++;
+                l.price = round2(ar.suggestedTotal);
                 l.createdAtMs = now;
-                repriced++;
             }
         }
-        if (repriced > 0) {
+        int totalChanged = downCount + upCount;
+        if (totalChanged > 0) {
             saveData();
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-            p.sendMessage(color("&8[&6Flea Market&8] &aAuto-repriced &e" + repriced
-                + " &aundercut/stale listing(s) to current market prices!"));
-        } else if (skippedBait == 0) {
+            p.sendMessage(color("&8[&6Flea Market&8] &aUpdated &e" + totalChanged + " &alisting(s) &8("
+                + downCount + " matched/lowered, &a" + upCount + " bumped up \u25B2&8)!"));
+        } else if (skippedNames.isEmpty()) {
             p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
             p.sendMessage(color("&8[&6Flea Market&8] &7All of your listings are already competitively priced!"));
         }
-        if (skippedBait > 0) {
+        if (!skippedNames.isEmpty()) {
             p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
-            p.sendMessage(color("&8[&6Flea Market&8] &e\u26A0 Skipped &f" + skippedBait
-                + " &elisting(s) whose price would drop >20% &7(possible bait listing \u2014 check manually in /flea my!)."));
+            String preview = String.join(", ", skippedNames.subList(0, Math.min(4, skippedNames.size())))
+                + (skippedNames.size() > 4 ? " (+" + (skippedNames.size() - 4) + " more)" : "");
+            p.sendMessage(color("&8[&6Flea Market&8] &e\u26A0 Skipped &f" + skippedNames.size()
+                + " &elisting(s) (>20% drop — possible bait): &f" + preview));
+            p.sendMessage(color("&7Right-Click the Gold Block for full audit, or Right-Click an item to edit manually!"));
         }
         openMarketGui(p, st);
     }
@@ -3478,6 +3694,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             p.sendMessage(color("&8[&6Flea Market&8] &aBought set &d" + title + " &8(" + l.bundleItems.size()
                 + " items) &afor &e" + formatMoney(l.price) + "&a!"));
             Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, holder.returnState));
+        }
+    }
+
+    private static final class PendingListingEdit {
+        final long listingId;
+        final GuiState returnState;
+
+        PendingListingEdit(long listingId, GuiState returnState) {
+            this.listingId = listingId;
+            this.returnState = returnState;
         }
     }
 
