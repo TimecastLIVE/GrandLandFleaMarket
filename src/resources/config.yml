@@ -39,9 +39,9 @@ maintenance:
 
 # WoW Auctionator-style Bulk Sell Auto-Pricing (/flea sell)
 auto-price:
-  # When undercutting another player's lowest /flea listing: lower by this % (at least min-undercut)
-  undercut-percent: 1.0
-  min-undercut: 1.0
+  # When matching/undercutting another player's lowest /flea listing (0.0 = Price-Match, no undercut war!)
+  undercut-percent: 0.0
+  min-undercut: 0.0
   # When no other /flea listing exists: price this % below live /shop buy price
   shop-discount-percent: 10.0
   # Anti-self-scam safety floor: never auto-price below /shop sell value (after Flea tax!)

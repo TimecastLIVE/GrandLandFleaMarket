@@ -211,8 +211,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         this.bonusSlotsPerRep = Math.max(0, getConfig().getInt("slots.bonus-slots-per-rep", 2));
         this.maxSlots = Math.max(baseSlots, getConfig().getInt("slots.max-slots", 50));
 
-        this.undercutPercent = Math.max(0.0, Math.min(50.0, getConfig().getDouble("auto-price.undercut-percent", 1.0)));
-        this.minUndercut = Math.max(0.01, getConfig().getDouble("auto-price.min-undercut", 1.0));
+        this.undercutPercent = Math.max(0.0, Math.min(50.0, getConfig().getDouble("auto-price.undercut-percent", 0.0)));
+        this.minUndercut = Math.max(0.0, getConfig().getDouble("auto-price.min-undercut", 0.0));
         this.shopDiscountPercent = Math.max(0.0, Math.min(75.0, getConfig().getDouble("auto-price.shop-discount-percent", 10.0)));
         this.respectShopSellFloor = getConfig().getBoolean("auto-price.respect-shop-sell-floor", true);
         this.enchantLevelMultiplier = Math.max(1.0, getConfig().getDouble("auto-price.enchant-level-multiplier", 1.65));
@@ -668,7 +668,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Arrays.asList(
                 "&eLeft-Click: &aBulk Auto-Price Sell GUI",
                 "&eRight-Click: &dSell Anything as a Set (2–9 items)",
-                "&7Auto-undercuts /flea & /shop (with anti-scam floor)",
+                (undercutPercent <= 0.0 && minUndercut <= 0.0)
+                    ? "&7Auto-matches /flea & /vendor (anti-bait & floor)"
+                    : "&7Auto-undercuts /flea & /shop (with anti-scam floor)",
                 "&8&m------------------------",
                 "&7Listing Slots: &e" + used + " / " + (cap >= 100000 ? "Unlimited" : String.valueOf(cap)),
                 "&7Total Sold: &a" + formatMoney(prof.totalVolume) + " &8(" + prof.completedSales + " sales)",
@@ -1476,7 +1478,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&7Available Flea Slots: &e" + (cap >= 100000 ? "Unlimited" : String.valueOf(avail))
                     + " &8(" + used + " active)",
                 "&7Drop any items/stacks in the slots above!",
-                "&a1. &7Undercuts lowest &e/flea &7listing (-" + formatPercent(undercutPercent) + ")",
+                "&a1. &7" + ((undercutPercent <= 0.0 && minUndercut <= 0.0)
+                    ? "Matches lowest &e/flea &7listing (no undercut war!)"
+                    : "Undercuts lowest &e/flea &7listing (-" + formatPercent(undercutPercent) + ")"),
                 "&a2. &7Otherwise &e" + formatPercent(shopDiscountPercent) + " below /shop &7buy price",
                 "&a3. &7Smart math for &dMulti-Enchant Books &7& Gear",
                 "&6Safety Floor: &7Never auto-prices below &e/sellgui&7!"
@@ -2006,18 +2010,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         String sig = itemSignature(stack);
 
-        // Priority 1: Check existing active /flea listings for exact same item
+        // Priority 1: Check existing active /flea listings for exact same item (skipping <50% bait listings!)
+        double baselineUnit = estimateBaselineUnitPrice(p, stack);
         Listing lowestOther = null;
         double lowestOtherUnit = Double.MAX_VALUE;
         double lowestOwnUnit = Double.MAX_VALUE;
 
         for (Listing l : listings.values()) {
+            if (l.isBundle()) continue;
             if (requireProperty && !hasActiveProperty(l.seller)) continue;
             if (!sig.equals(itemSignature(l.item))) continue;
             double u = l.price / Math.max(1, l.item.getAmount());
             if (l.seller.equals(p.getUniqueId())) {
                 if (u < lowestOwnUnit) lowestOwnUnit = u;
             } else {
+                // Ignore suspicious lowball bait listings (<50% of baseline /vendor/enchant/key value)
+                if (baselineUnit > 0.0 && u < baselineUnit * 0.50) continue;
                 if (u < lowestOtherUnit) {
                     lowestOtherUnit = u;
                     lowestOther = l;
@@ -2030,9 +2038,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         boolean clamped = false;
 
         if (lowestOther != null) {
-            double cut = Math.max(minUndercut, lowestOtherUnit * (undercutPercent / 100.0));
-            chosenUnit = Math.max(0.01, lowestOtherUnit - cut);
-            reason = "Undercut " + lowestOther.sellerName + " (" + formatMoney(lowestOtherUnit) + "/ea)";
+            if (undercutPercent <= 0.0 && minUndercut <= 0.0) {
+                chosenUnit = lowestOtherUnit;
+                reason = "Matched " + lowestOther.sellerName + " (" + formatMoney(lowestOtherUnit) + "/ea)";
+            } else {
+                double cut = Math.max(minUndercut, lowestOtherUnit * (undercutPercent / 100.0));
+                chosenUnit = Math.max(0.01, lowestOtherUnit - cut);
+                reason = "Undercut " + lowestOther.sellerName + " (" + formatMoney(lowestOtherUnit) + "/ea)";
+            }
         } else if (lowestOwnUnit < Double.MAX_VALUE) {
             // Never undercut your own listing — match your own unit price!
             chosenUnit = lowestOwnUnit;
@@ -2421,14 +2434,35 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Maintenance: Overpriced Auto-Return, Auto-Reprice & 14d Foreclosure --------------------
 
+    private double estimateBaselineUnitPrice(OfflinePlayer seller, ItemStack stack) {
+        if (stack == null || stack.getType() == Material.AIR) return -1.0;
+        int customXp = getCustomXpBottleAmount(stack);
+        if (customXp > 0) {
+            double vanillaBuy = getShopUnitBuyPrice(seller, new ItemStack(Material.EXPERIENCE_BOTTLE));
+            double xpUnit = vanillaBuy > 0.0 ? (vanillaBuy / 7.0) : 2.0;
+            return customXp * xpUnit;
+        }
+        double shopBuy = getShopUnitBuyPrice(seller, stack);
+        if (stack.getType() == Material.ENCHANTED_BOOK) {
+            return shopBuy > 0.0 ? shopBuy : calculateEnchantedBookValue(seller, stack);
+        }
+        if (hasAnyEnchantments(stack)) {
+            return calculateEnchantedGearValue(seller, stack, shopBuy);
+        }
+        if (shopBuy > 0.0) return shopBuy;
+        return estimateExtractionKeyValue(stack);
+    }
+
     private double findLowestCompetingUnitPrice(ItemStack item, UUID excludeSeller) {
         String sig = itemSignature(item);
+        double baselineUnit = estimateBaselineUnitPrice(Bukkit.getOfflinePlayer(excludeSeller), item);
         double best = Double.MAX_VALUE;
         for (Listing l : listings.values()) {
-            if (l.seller.equals(excludeSeller)) continue;
+            if (l.isBundle() || l.seller.equals(excludeSeller)) continue;
             if (requireProperty && !hasActiveProperty(l.seller)) continue;
             if (!sig.equals(itemSignature(l.item))) continue;
             double u = l.price / Math.max(1, l.item.getAmount());
+            if (baselineUnit > 0.0 && u < baselineUnit * 0.50) continue; // Ignore <50% bait listings!
             if (u < best) best = u;
         }
         return best < Double.MAX_VALUE ? best : -1.0;
@@ -2458,6 +2492,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private void repriceUndercutAndStaleListings(Player p, GuiState st) {
         int repriced = 0;
+        int skippedBait = 0;
         long now = System.currentTimeMillis();
         for (Listing l : listings.values()) {
             if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
@@ -2474,6 +2509,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
             ReviewEntry calc = calculateAutoPrice(p, l.item);
             if (calc.price >= minPrice && calc.price <= maxPrice && Math.abs(calc.price - l.price) >= 0.01) {
+                // Anti-bait guard: never silently drop a listing >20% in one click unless it was >2x overpriced
+                if (!isOverpriced && calc.price < l.price * 0.80) {
+                    skippedBait++;
+                    continue;
+                }
                 l.price = calc.price;
                 l.createdAtMs = now;
                 repriced++;
@@ -2483,10 +2523,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             saveData();
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
             p.sendMessage(color("&8[&6Flea Market&8] &aAuto-repriced &e" + repriced
-                + " &aundercut/stale listing(s) to current market auto-prices!"));
-        } else {
+                + " &aundercut/stale listing(s) to current market prices!"));
+        } else if (skippedBait == 0) {
             p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
             p.sendMessage(color("&8[&6Flea Market&8] &7All of your listings are already competitively priced!"));
+        }
+        if (skippedBait > 0) {
+            p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+            p.sendMessage(color("&8[&6Flea Market&8] &e\u26A0 Skipped &f" + skippedBait
+                + " &elisting(s) whose price would drop >20% &7(possible bait listing \u2014 check manually in /flea my!)."));
         }
         openMarketGui(p, st);
     }
