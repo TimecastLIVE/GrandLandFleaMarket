@@ -86,6 +86,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private boolean respectShopSellFloor;
     private double enchantLevelMultiplier;
     private final Map<String, Double> enchantValues = new HashMap<>();
+    private final Map<String, Double> firRarityMultipliers = new HashMap<>();
+    private final Map<String, Double> firSetMultipliers = new HashMap<>();
+    private double firUncommonMendingBonus;
 
     // Stale / Overpriced & Foreclosure Maintenance Config
     private double overpriceMultiplier;
@@ -241,6 +244,35 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
         enchantValues.putIfAbsent("DEFAULT", 500.0);
+
+        firRarityMultipliers.clear();
+        firRarityMultipliers.put("COMMON", 0.18);
+        firRarityMultipliers.put("UNCOMMON", 0.30);
+        firRarityMultipliers.put("RARE", 0.65);
+        firRarityMultipliers.put("EPIC", 1.50);
+        firRarityMultipliers.put("LEGENDARY", 2.25);
+        firRarityMultipliers.put("ULTIMATE", 3.50);
+        firRarityMultipliers.put("DEFAULT", 0.35);
+        ConfigurationSection firSec = getConfig().getConfigurationSection("auto-price.fir-gear-multipliers");
+        if (firSec != null) {
+            for (String k : firSec.getKeys(false)) {
+                firRarityMultipliers.put(k.trim().toUpperCase(Locale.ROOT), Math.max(0.01, firSec.getDouble(k, 0.35)));
+            }
+        }
+
+        firSetMultipliers.clear();
+        firSetMultipliers.put("RARE", 0.85);
+        firSetMultipliers.put("EPIC", 1.85);
+        firSetMultipliers.put("LEGENDARY", 2.75);
+        firSetMultipliers.put("ULTIMATE", 4.25);
+        ConfigurationSection setSec = getConfig().getConfigurationSection("auto-price.fir-set-multipliers");
+        if (setSec != null) {
+            for (String k : setSec.getKeys(false)) {
+                firSetMultipliers.put(k.trim().toUpperCase(Locale.ROOT), Math.max(0.01, setSec.getDouble(k, 1.0)));
+            }
+        }
+
+        this.firUncommonMendingBonus = Math.max(0.0, getConfig().getDouble("auto-price.fir-uncommon-mending-bonus", 0.10));
 
         propCacheTime.clear();
         propCacheVal.clear();
@@ -2216,7 +2248,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         // Scale by remaining durability (35% floor + 65% durability ratio)
         int durPct = getDurabilityPercent(item);
         double durMult = 0.35 + (0.65 * (durPct / 100.0));
-        return rawTotal * durMult;
+        return rawTotal * durMult * getFirGearMultiplier(item);
     }
 
     private static double gearEnchantTierMultiplier(Material mat) {
@@ -3297,6 +3329,54 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
         return false;
+    }
+
+    private String getFirRarity(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return null;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return null;
+        org.bukkit.persistence.PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        String r = pdc.get(new NamespacedKey("grandlandextraction", "fir_rarity"), PersistentDataType.STRING);
+        if (r != null && !r.isBlank()) {
+            return r.trim().toUpperCase(Locale.ROOT);
+        }
+        if (meta.hasLore() && meta.getLore() != null) {
+            for (String line : meta.getLore()) {
+                if (line == null) continue;
+                String upper = ChatColor.stripColor(line).toUpperCase(Locale.ROOT);
+                if (upper.contains("ULTIMATE")) return "ULTIMATE";
+                if (upper.contains("LEGENDARY")) return "LEGENDARY";
+                if (upper.contains("EPIC")) return "EPIC";
+                if (upper.contains("RARE")) return "RARE";
+                if (upper.contains("UNCOMMON")) return "UNCOMMON";
+                if (upper.contains("COMMON")) return "COMMON";
+            }
+        }
+        return null;
+    }
+
+    private boolean isFirSetPiece(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return false;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return false;
+        return meta.getPersistentDataContainer().has(new NamespacedKey("grandlandextraction", "fir_set"), PersistentDataType.STRING);
+    }
+
+    private double getFirGearMultiplier(ItemStack item) {
+        if (!isFoundInRaid(item)) return 1.0;
+        String rarity = getFirRarity(item);
+        if (rarity == null) rarity = "DEFAULT";
+        if (isFirSetPiece(item) && firSetMultipliers.containsKey(rarity)) {
+            return Math.max(0.01, firSetMultipliers.get(rarity));
+        }
+        double mult = firRarityMultipliers.getOrDefault(rarity, firRarityMultipliers.getOrDefault("DEFAULT", 0.35));
+        if ("UNCOMMON".equals(rarity)) {
+            ItemMeta meta = item.getItemMeta();
+            if (meta != null && meta.hasEnchant(Enchantment.MENDING)) {
+                mult += firUncommonMendingBonus;
+            }
+        }
+        return Math.max(0.01, mult);
     }
 
     private enum Category {

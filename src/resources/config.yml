@@ -48,6 +48,23 @@ auto-price:
   respect-shop-sell-floor: true
   # Enchantment level scaling: base * (level-multiplier ^ (level - 1))
   enchant-level-multiplier: 1.65
+  # Found-in-Raid (FiR) enchanted gear rarity multipliers (normal non-FiR gear stays 1.00x untouched!)
+  fir-gear-multipliers:
+    COMMON: 0.18
+    UNCOMMON: 0.30
+    RARE: 0.65
+    EPIC: 1.50
+    LEGENDARY: 2.25
+    ULTIMATE: 3.50
+    DEFAULT: 0.35
+  # Extra multiplier bonus for UNCOMMON FiR gear that rolled Mending (added to UNCOMMON multiplier)
+  fir-uncommon-mending-bonus: 0.10
+  # Override multipliers for FiR Raid Set pieces (items carrying grandlandextraction:fir_set)
+  fir-set-multipliers:
+    RARE: 0.85
+    EPIC: 1.85
+    LEGENDARY: 2.75
+    ULTIMATE: 4.25
   # Base prices for Level 1 enchantments (used for Enchanted Books & Enchanted Gear)
   enchant-values:
     MENDING: 4000
