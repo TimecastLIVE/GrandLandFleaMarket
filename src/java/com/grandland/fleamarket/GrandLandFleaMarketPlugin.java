@@ -2438,17 +2438,25 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         ItemMeta meta = item.getItemMeta();
         if (meta == null || !meta.hasEnchants()) return -1.0;
 
-        // EconomyShopGUI returns -1 for enchanted items when enchanted-variants is false,
-        // so look up the unenchanted base item's live /vendor price before falling back to material estimates!
+        // Blanket base-item lookup: always query the unenchanted base item's live /vendor price
+        // (buy price first, then 2x sell price for sell-only items) before falling back to material estimates!
+        ItemStack cleanBase = new ItemStack(item.getType());
         double cleanBaseBuy = shopBuyUnit > 0.0
             ? shopBuyUnit
-            : getShopUnitBuyPrice(p, new ItemStack(item.getType()));
+            : getShopUnitBuyPrice(p, cleanBase);
+        if (cleanBaseBuy <= 0.0) {
+            double cleanBaseSell = getShopUnitSellPrice(p, cleanBase);
+            if (cleanBaseSell > 0.0) {
+                cleanBaseBuy = cleanBaseSell * 2.0;
+            }
+        }
 
         double baseItemVal = cleanBaseBuy > 0.0
             ? cleanBaseBuy * (1.0 - (shopDiscountPercent / 100.0))
             : estimateGearBaseMaterialValue(item.getType());
 
-        double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false) * gearEnchantTierMultiplier(item.getType());
+        double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false)
+            * gearEnchantTierMultiplier(item.getType(), cleanBaseBuy);
         double rawTotal = baseItemVal + enchVal;
 
         // Scale by remaining durability (35% floor + 65% durability ratio)
@@ -2464,7 +2472,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return 0.15 + (0.85 * (durPct / 100.0));
     }
 
-    private static double gearEnchantTierMultiplier(Material mat) {
+    private static double gearEnchantTierMultiplier(Material mat, double cleanBaseBuy) {
         String n = mat.name();
         if (n.startsWith("NETHERITE_")
                 || mat == Material.BOW
@@ -2484,7 +2492,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (n.startsWith("IRON_")) {
             return 0.25;
         }
-        return 0.15;
+        if (n.startsWith("WOODEN_") || n.startsWith("STONE_") || n.startsWith("LEATHER_")
+                || n.startsWith("GOLDEN_") || n.startsWith("CHAINMAIL_") || n.startsWith("COPPER_")) {
+            return 0.15;
+        }
+        // Blanket future-proof tiering for any brand-new enchantable item based on live /vendor base price
+        if (cleanBaseBuy >= 2500.0) return 0.85;
+        if (cleanBaseBuy >= 400.0) return 0.70;
+        if (cleanBaseBuy >= 100.0) return 0.40;
+        return 0.25;
     }
 
     private double lookupSingleEnchantShopPrice(OfflinePlayer p, Enchantment ench, int level) {
