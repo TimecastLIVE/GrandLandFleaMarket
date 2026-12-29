@@ -25,6 +25,8 @@ import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -4042,5 +4044,194 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double offlineLiquidated;
         int offlineLiquidatedCount;
         int offlineOverpricedReturned;
+    }
+
+    // -------------------- /vendor -> /flea Deal Overlay & Quick-Jump --------------------
+
+    private static final Set<String> VENDOR_MULTI_VARIANT_SKIP = Set.of(
+        "POTION",
+        "SPLASH_POTION",
+        "LINGERING_POTION",
+        "TIPPED_ARROW",
+        "ENCHANTED_BOOK",
+        "SPAWNER",
+        "GOAT_HORN",
+        "OMINOUS_BOTTLE"
+    );
+
+    private static final class VendorFleaLink {
+        final String sig;
+        final String label;
+        VendorFleaLink(String sig, String label) {
+            this.sig = sig;
+            this.label = label;
+        }
+    }
+
+    // playerUuid -> (topSlot -> VendorFleaLink)
+    private final Map<UUID, Map<Integer, VendorFleaLink>> vendorFleaLinks = new HashMap<>();
+
+    private boolean isOwnFleaGui(Inventory inv) {
+        if (inv == null) return false;
+        InventoryHolder h = inv.getHolder();
+        return h instanceof FleaHolder
+            || h instanceof BuyPickerHolder
+            || h instanceof SellDropHolder
+            || h instanceof SellReviewHolder
+            || h instanceof BundleSellHolder
+            || h instanceof BundlePreviewHolder;
+    }
+
+    private boolean isLikelyVendorGui(Inventory top) {
+        if (top == null || !esguiReady) return false;
+        if (top.getType() != InventoryType.CHEST) return false;
+        if (top.getLocation() != null) return false; // Never touch physical chests/containers
+        if (isOwnFleaGui(top)) return false;
+        return true;
+    }
+
+    private void decorateVendorInventory(Player p) {
+        if (p == null || !p.isOnline()) return;
+        Inventory top = p.getOpenInventory().getTopInventory();
+        if (!isLikelyVendorGui(top)) {
+            vendorFleaLinks.remove(p.getUniqueId());
+            return;
+        }
+
+        // Pre-index cheapest active plain /flea listing per material signature (O(listings))
+        Map<String, double[]> cheapestBySig = new HashMap<>(); // sig -> [minUnit, count]
+        for (Listing l : listings.values()) {
+            if (l.isBundle() || l.item == null || l.item.getType() == Material.AIR) continue;
+            if (requireProperty && !hasActiveProperty(l.seller)) continue;
+            String sig = itemSignature(l.item);
+            double unit = l.price / Math.max(1, l.item.getAmount());
+            if (!(unit > 0.0)) continue;
+            double[] arr = cheapestBySig.get(sig);
+            if (arr == null) {
+                cheapestBySig.put(sig, new double[]{ unit, 1.0 });
+            } else {
+                if (unit < arr[0]) arr[0] = unit;
+                arr[1] += 1.0;
+            }
+        }
+
+        Map<Integer, VendorFleaLink> slotLinks = new HashMap<>();
+        int size = top.getSize();
+        for (int slot = 0; slot < size; slot++) {
+            ItemStack guiItem = top.getItem(slot);
+            if (guiItem == null || guiItem.getType() == Material.AIR) continue;
+            Material mat = guiItem.getType();
+            if (VENDOR_MULTI_VARIANT_SKIP.contains(mat.name())) continue;
+
+            ItemMeta meta = guiItem.getItemMeta();
+            if (meta == null || !meta.hasLore()) continue;
+            List<String> lore = meta.getLore();
+            if (lore == null || lore.isEmpty()) continue;
+
+            // Only annotate actual EconomyShopGUI /vendor items (must show Buy Price in lore)
+            boolean hasBuyPriceLore = false;
+            boolean alreadyTagged = false;
+            for (String line : lore) {
+                String stripped = ChatColor.stripColor(line);
+                if (stripped == null) continue;
+                String low = stripped.toLowerCase(Locale.ROOT);
+                if (low.contains("buy price")) hasBuyPriceLore = true;
+                if (low.contains("cheaper on /flea")) alreadyTagged = true;
+            }
+            if (!hasBuyPriceLore) continue;
+
+            ItemStack probe = new ItemStack(mat, 1);
+            String sig = itemSignature(probe);
+            double[] fleaInfo = cheapestBySig.get(sig);
+            if (fleaInfo == null) continue;
+
+            double vendorBuyUnit = getShopUnitBuyPrice(p, probe);
+            if (!(vendorBuyUnit > 0.0)) continue;
+
+            double fleaUnit = fleaInfo[0];
+            if (!(fleaUnit < vendorBuyUnit * 0.995)) continue;
+
+            // Count how many active listings are strictly cheaper than vendorBuyUnit
+            int cheaperCount = 0;
+            for (Listing l : listings.values()) {
+                if (l.isBundle() || l.item == null) continue;
+                if (requireProperty && !hasActiveProperty(l.seller)) continue;
+                if (!sig.equals(itemSignature(l.item))) continue;
+                double u = l.price / Math.max(1, l.item.getAmount());
+                if (u > 0.0 && u < vendorBuyUnit * 0.995) cheaperCount++;
+            }
+            if (cheaperCount <= 0) continue;
+
+            slotLinks.put(slot, new VendorFleaLink(sig, friendlyItemName(probe)));
+
+            if (!alreadyTagged) {
+                int pctOff = (int) Math.round(((vendorBuyUnit - fleaUnit) / vendorBuyUnit) * 100.0);
+                List<String> newLore = new ArrayList<>(lore);
+                newLore.add("");
+                newLore.add(color("&a&l\u2605 Cheaper on /flea: &e" + formatMoney(fleaUnit) + "/ea &7(-" + pctOff + "% \u00B7 "
+                    + cheaperCount + " offer" + (cheaperCount == 1 ? "" : "s") + ")"));
+                newLore.add(color("&ePress [Q] / Middle-Click &7to view on /flea!"));
+                meta.setLore(newLore);
+                guiItem.setItemMeta(meta);
+                top.setItem(slot, guiItem);
+            }
+        }
+
+        if (slotLinks.isEmpty()) {
+            vendorFleaLinks.remove(p.getUniqueId());
+        } else {
+            vendorFleaLinks.put(p.getUniqueId(), slotLinks);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onVendorGuiOpen(InventoryOpenEvent event) {
+        if (!(event.getPlayer() instanceof Player p)) return;
+        if (!isLikelyVendorGui(event.getInventory())) return;
+        Bukkit.getScheduler().runTask(this, () -> decorateVendorInventory(p));
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onVendorGuiFleaJump(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        Inventory top = event.getView().getTopInventory();
+        if (!isLikelyVendorGui(top)) return;
+
+        ClickType ct = event.getClick();
+        if (event.getClickedInventory() == top
+            && (ct == ClickType.DROP || ct == ClickType.CONTROL_DROP || ct == ClickType.MIDDLE || ct == ClickType.SWAP_OFFHAND)) {
+            Map<Integer, VendorFleaLink> slotMap = vendorFleaLinks.get(p.getUniqueId());
+            VendorFleaLink link = slotMap != null ? slotMap.get(event.getSlot()) : null;
+            if (link != null) {
+                event.setCancelled(true);
+                vendorFleaLinks.remove(p.getUniqueId());
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.25f);
+                Bukkit.getScheduler().runTask(this, () -> {
+                    GuiState st = new GuiState();
+                    st.itemFilterSig = link.sig;
+                    st.itemFilterLabel = link.label;
+                    st.sortMode = SortMode.LOWEST_UNIT;
+                    openMarketGui(p, st);
+                });
+                return;
+            }
+        }
+
+        // Re-decorate 1 tick later in case player clicked Next/Prev Page inside /vendor
+        if (event.getClickedInventory() == top) {
+            Bukkit.getScheduler().runTask(this, () -> decorateVendorInventory(p));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onVendorGuiClose(InventoryCloseEvent event) {
+        if (event.getPlayer() instanceof Player p) {
+            vendorFleaLinks.remove(p.getUniqueId());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onVendorQuitCleanup(PlayerQuitEvent event) {
+        vendorFleaLinks.remove(event.getPlayer().getUniqueId());
     }
 }
