@@ -845,6 +845,15 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                     lore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(shopSell) + " &c(-" + absPct + "% below /vendor)"));
                 }
             }
+            double fleaFloor = plugin.findLowestFleaUnitPricePublic(o.template);
+            if (fleaFloor > 0.0) {
+                double netPayout = o.unitPrice * (1.0 - sellerTaxPercent / 100.0);
+                if (fleaFloor < netPayout - 0.005) {
+                    lore.add(color("&7Cheapest /flea: &b" + plugin.fmtMoneyPublic(fleaFloor) + "/ea &a★ Instant Flip!"));
+                } else {
+                    lore.add(color("&7Cheapest /flea: &b" + plugin.fmtMoneyPublic(fleaFloor) + "/ea"));
+                }
+            }
             lore.add(color("&7Still Wants: &e" + rem + " &8(" + o.delivered + "/" + o.amount + ")"));
             lore.add(color("&7Escrow Left: &6" + plugin.fmtMoneyPublic(o.escrow)));
             lore.add(color("&7Ends in: &f" + formatRemainingTime(o.expiresAt)));
@@ -1031,6 +1040,17 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
     // -------------------- GUI 4: Create / Edit Order (Auto-Priced +10%) --------------------
 
+    public void openCreateForItem(Player p, ItemStack sample) {
+        if (sample == null || sample.getType() == Material.AIR || !isOrderAllowed(sample.getType())) {
+            openCatalogGui(p, 0, "");
+            return;
+        }
+        ItemStack tpl = sample.clone();
+        tpl.setAmount(1);
+        SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
+        openCreateOrderGui(p, tpl, hasExactMeta(tpl), 64, sug.price, defaultDurationDays, null, false);
+    }
+
     public void openCreateOrderGui(Player p, ItemStack template, boolean exact, int amount, double unitPrice, int durationDays, Long editOrderId) {
         openCreateOrderGui(p, template, exact, amount, unitPrice, durationDays, editOrderId, false);
     }
@@ -1046,6 +1066,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         for (int i = 0; i < 54; i++) inv.setItem(i, pane);
 
         double shopSell = plugin.getShopSellUnitPublic(p, template);
+        double shopBuy = plugin.getShopBuyUnitPublic(p, template);
         double fleaFloor = plugin.findLowestFleaUnitPricePublic(template);
         double bestOpen = getBestOpenOrderPrice(template, editOrderId);
         SuggestedPrice sug = computeSuggestedBuyPrice(p, template);
@@ -1103,6 +1124,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         } else {
             insightLore.add(color("&7/vendor Sell: &8Not sold in /vendor"));
         }
+        if (shopBuy > 0) {
+            insightLore.add(color("&7/vendor Buy: &6" + plugin.fmtMoneyPublic(shopBuy) + "/ea"));
+        }
         if (fleaFloor > 0) {
             insightLore.add(color("&7Cheapest /flea: &b" + plugin.fmtMoneyPublic(fleaFloor) + "/ea"));
             if (fleaFloor <= h.unitPrice) {
@@ -1115,6 +1139,25 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             insightLore.add(color("&7Best Open /order: &aNone (You'll be #1!)"));
         }
         inv.setItem(13, uiBtn(Material.SPYGLASS, "&b&lMarket Price Insight", insightLore));
+
+        // Slot 15: One-click jump to whichever instant-buy market is cheapest right now (/flea vs /vendor)
+        if (fleaFloor > 0 && fleaFloor <= h.unitPrice && (shopBuy <= 0 || fleaFloor <= shopBuy)) {
+            h.cheaperTarget = "flea";
+            inv.setItem(15, uiBtn(Material.EMERALD, "&a&l★ Buy Cheaper on /flea!",
+                Arrays.asList(
+                    "&7Cheapest /flea: &a" + plugin.fmtMoneyPublic(fleaFloor) + "/ea",
+                    "&7Your Order Bid: &f" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
+                    "&eClick to jump straight to /flea →"
+                )));
+        } else if (shopBuy > 0 && shopBuy <= h.unitPrice) {
+            h.cheaperTarget = "vendor";
+            inv.setItem(15, uiBtn(Material.GOLD_INGOT, "&6&l★ Buy Cheaper at /vendor!",
+                Arrays.asList(
+                    "&7/vendor Buy: &a" + plugin.fmtMoneyPublic(shopBuy) + "/ea",
+                    "&7Your Order Bid: &f" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
+                    "&eClick to open /vendor →"
+                )));
+        }
 
         // Price controls row (slots 19..25)
         inv.setItem(19, uiBtn(Material.RED_STAINED_GLASS_PANE, "&c-10%", Collections.singletonList("&7Lower unit price by 10%")));
@@ -1421,6 +1464,16 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             SuggestedPrice sug = computeSuggestedBuyPrice(p, ch.template);
             double bestOpen = getBestOpenOrderPrice(ch.template, ch.editOrderId);
 
+            if (slot == 15 && ch.cheaperTarget != null) {
+                playUp(p);
+                if ("flea".equals(ch.cheaperTarget)) {
+                    plugin.openMarketFilteredPublic(p, ch.template);
+                } else if ("vendor".equals(ch.cheaperTarget)) {
+                    p.closeInventory();
+                    p.performCommand("vendor");
+                }
+                return;
+            }
             if (slot == 19) { ch.unitPrice = clampPrice(ch.unitPrice * 0.90); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
             if (slot == 20) { ch.unitPrice = clampPrice(ch.unitPrice * 0.95); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
             if (slot == 21) {
@@ -2158,6 +2211,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         int durationDays;
         final Long editOrderId;
         boolean confirmArmed;
+        String cheaperTarget;
         Inventory inv;
         OrderCreateHolder(ItemStack template, boolean exactMatch, int amount, double unitPrice, int durationDays, Long editOrderId, boolean confirmArmed) {
             this.template = template;

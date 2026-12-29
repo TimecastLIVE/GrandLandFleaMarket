@@ -1305,7 +1305,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double unitPrice = Math.max(0.01, round2(sample.price / Math.max(1, sample.item.getAmount())));
         String itemName = friendlyItemName(sample.item);
 
-        BuyPickerHolder holder = new BuyPickerHolder(poolIds, returnState, totalAvail, unitPrice, itemName);
+        double shopBuyUnit = getShopUnitBuyPrice(p, sample.item);
+        boolean cheaperAtVendor = shopBuyUnit > 0.0 && shopBuyUnit < unitPrice - 0.005;
+        BuyPickerHolder holder = new BuyPickerHolder(poolIds, returnState, totalAvail, unitPrice, itemName, sample.item.clone(), cheaperAtVendor);
         Inventory gui = Bukkit.createInventory(holder, 27, color("&6Buy &e" + truncate(itemName, 16) + " &8(" + formatMoney(unitPrice) + "/ea)"));
         holder.gui = gui;
 
@@ -1350,9 +1352,34 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&7Available: &b1 – " + String.format(Locale.US, "%,d", totalAvail)
             )));
 
+        // One-click jump to Buy Order (slot 20)
+        if (ordersManager != null && (p.hasPermission("grandlandfleamarket.orders")
+            || p.hasPermission("grandlandfleamarket.use")
+            || p.hasPermission("grandlandfleamarket.admin"))) {
+            gui.setItem(20, makeButton(Material.WRITABLE_BOOK,
+                "&b&l★ Bid Lower via /order",
+                Arrays.asList(
+                    "&7Post a Buy Order for &f" + itemName,
+                    "&7Auto-prices at live /vendor sell +25%",
+                    "&eClick to open Create Order →"
+                )));
+        }
+
         // Back Button (slot 22)
         gui.setItem(22, makeButton(Material.ARROW, "&e← Back to Flea Market",
             Collections.singletonList("&7Cancel without buying")));
+
+        // One-click jump to cheaper /vendor (slot 24)
+        if (cheaperAtVendor) {
+            int savePct = (int) Math.max(1, Math.round(((unitPrice - shopBuyUnit) / unitPrice) * 100.0));
+            gui.setItem(24, makeButton(Material.GOLD_INGOT,
+                "&6&l★ Buy Cheaper at /vendor!",
+                Arrays.asList(
+                    "&7/vendor Buy: &a" + formatMoney(shopBuyUnit) + "/ea",
+                    "&7Save &a-" + savePct + "% &7vs this /flea listing!",
+                    "&eClick to open /vendor →"
+                )));
+        }
 
         p.openInventory(gui);
     }
@@ -1380,6 +1407,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (event.getClickedInventory() != top) return;
 
         int slot = event.getSlot();
+        if (slot == 20 && ordersManager != null) {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.25f);
+            Bukkit.getScheduler().runTask(this, () -> ordersManager.openCreateForItem(p, holder.sampleItem));
+            return;
+        }
+        if (slot == 24 && holder.cheaperAtVendor) {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.25f);
+            Bukkit.getScheduler().runTask(this, () -> {
+                p.closeInventory();
+                p.performCommand("vendor");
+            });
+            return;
+        }
         if (slot == 22) {
             p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
             Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, holder.returnState));
@@ -3562,15 +3602,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         final int totalAvail;
         final double unitPrice;
         final String itemName;
+        final ItemStack sampleItem;
+        final boolean cheaperAtVendor;
         final Map<Integer, Integer> slotToQty = new HashMap<>();
         Inventory gui;
 
-        BuyPickerHolder(List<Long> poolIds, GuiState returnState, int totalAvail, double unitPrice, String itemName) {
+        BuyPickerHolder(List<Long> poolIds, GuiState returnState, int totalAvail, double unitPrice, String itemName, ItemStack sampleItem, boolean cheaperAtVendor) {
             this.poolIds = poolIds;
             this.returnState = returnState;
             this.totalAvail = totalAvail;
             this.unitPrice = unitPrice;
             this.itemName = itemName;
+            this.sampleItem = sampleItem;
+            this.cheaperAtVendor = cheaperAtVendor;
         }
 
         @Override
@@ -4255,6 +4299,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     double getShopSellUnitPublic(OfflinePlayer p, ItemStack sample) {
         return getShopUnitSellPrice(p, sample);
+    }
+
+    double getShopBuyUnitPublic(OfflinePlayer p, ItemStack sample) {
+        return getShopUnitBuyPrice(p, sample);
+    }
+
+    void openMarketFilteredPublic(Player p, ItemStack sample) {
+        if (sample == null || sample.getType() == Material.AIR) {
+            openMarketGui(p, new GuiState());
+            return;
+        }
+        GuiState st = new GuiState();
+        st.itemFilterSig = itemSignature(sample);
+        st.itemFilterLabel = friendlyItemName(sample);
+        st.sortMode = SortMode.LOWEST_UNIT;
+        openMarketGui(p, st);
     }
 
     double findLowestFleaUnitPricePublic(ItemStack sample) {
