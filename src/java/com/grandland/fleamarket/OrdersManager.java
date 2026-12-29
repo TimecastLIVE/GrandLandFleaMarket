@@ -1614,11 +1614,58 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 ih.consumed = true;
                 sellBypassUntil.put(p.getUniqueId(), System.currentTimeMillis() + 15_000L);
                 playClick(p);
-                final String cmd = ih.fromSellGui ? "sellgui" : "sellhand";
+                final String cmd = ih.sourceCommand;
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     p.closeInventory();
                     p.performCommand(cmd);
                 });
+            }
+            return;
+        }
+
+        if (holder instanceof FleaDemandInterceptHolder fh) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot == 11) {
+                playDown(p);
+                p.closeInventory();
+                return;
+            }
+            if (slot == 15 && !fh.consumed) {
+                fh.consumed = true;
+                List<ItemStack> extracted = extractItemsFromInventory(p, fh.targetMaterials, fh.fromSellAll);
+                if (extracted.isEmpty()) {
+                    playError(p);
+                    p.sendMessage(color("&eThose items are no longer in your inventory."));
+                    p.closeInventory();
+                    return;
+                }
+                playUp(p);
+                Bukkit.getScheduler().runTask(plugin, () -> plugin.openSellDropGuiPublic(p, extracted));
+                return;
+            }
+            if (slot == 22 && !fh.consumed) {
+                fh.consumed = true;
+                sellBypassUntil.put(p.getUniqueId(), System.currentTimeMillis() + 15_000L);
+                playClick(p);
+                final String cmd = fh.sourceCommand;
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    p.closeInventory();
+                    p.performCommand(cmd);
+                });
+                return;
+            }
+            if (slot == 26 && !fh.consumed) {
+                fh.consumed = true;
+                DemandTracker dt = plugin.getDemandTrackerPublic();
+                if (dt != null) {
+                    boolean muted = dt.toggleTipsMuted(p.getUniqueId());
+                    p.sendMessage(color(muted
+                        ? "&8[&6Flea Market&8] &eMuted /flea demand tips. Run &f/flea tips &eto turn them back on."
+                        : "&8[&6Flea Market&8] &aEnabled /flea demand tips!"));
+                }
+                playClick(p);
+                p.closeInventory();
             }
         }
     }
@@ -1727,7 +1774,57 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             final double fVendor = round2(totalVendor);
             final double fOrders = round2(totalOrdersNet);
             Bukkit.getScheduler().runTask(plugin, () ->
-                openSellInterceptGui(p, breakdown, targetMats, fQty, fVendor, fOrders, true));
+                openSellInterceptGui(p, breakdown, targetMats, fQty, fVendor, fOrders, "sellgui"));
+            return;
+        }
+
+        // No active Buy Orders beat /vendor — check rolling 7d hot /flea demand
+        DemandTracker dt = plugin.getDemandTrackerPublic();
+        if (dt == null || !dt.isEnabled() || dt.isTipsMuted(p.getUniqueId()) || !plugin.canListOnFleaPublic(p)) return;
+
+        int fleaQty = 0;
+        double fleaVendorTotal = 0.0;
+        double fleaEstNetTotal = 0.0;
+        int maxDemandEvents = 0;
+        Map<String, Integer> fleaBreakdown = new LinkedHashMap<>();
+        Set<Material> fleaMats = new java.util.HashSet<>();
+        List<ItemStack> fleaHeldBack = new ArrayList<>();
+        double fleaTax = plugin.getSaleTaxPercentPublic();
+
+        for (int s = 0; s < top.getSize(); s++) {
+            ItemStack it = top.getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            double shopSell = plugin.getShopSellUnitPublic(p, it);
+            if (shopSell <= 0.0) continue;
+            double shopBuy = plugin.getShopBuyUnitPublic(p, it);
+            boolean isFir = plugin.isFoundInRaidPublic(it);
+            DemandTracker.Recommendation rec = dt.evaluateForFlea(p, it, shopSell, shopBuy, fleaTax, isFir);
+            if (rec == null) continue;
+
+            fleaHeldBack.add(it.clone());
+            top.setItem(s, null);
+            fleaQty += it.getAmount();
+            fleaVendorTotal += it.getAmount() * shopSell;
+            fleaEstNetTotal += it.getAmount() * rec.estNetUnitPrice;
+            if (rec.summary.totalEvents > maxDemandEvents) maxDemandEvents = rec.summary.totalEvents;
+            fleaBreakdown.merge(prettyItem(it), it.getAmount(), Integer::sum);
+            fleaMats.add(it.getType());
+        }
+
+        if (fleaQty > 0) {
+            for (ItemStack hb : fleaHeldBack) plugin.returnItemSafelyPublic(p, hb);
+            double extra = round2(fleaEstNetTotal - fleaVendorTotal);
+            playArm(p);
+            p.sendMessage(color("&8[&6Flea Market&8] &eHeld back &f" + fleaQty + " item(s) &efrom /sellgui — high "
+                + dt.getWindowDays() + "d demand! Est. &a+" + plugin.fmtMoneyPublic(extra)
+                + " &emore on /flea &8(&f/flea tips &8to mute)"));
+            final int fq = fleaQty;
+            final double fv = round2(fleaVendorTotal);
+            final double ff = round2(fleaEstNetTotal);
+            final int fEvents = maxDemandEvents;
+            final int fWin = dt.getWindowDays();
+            Bukkit.getScheduler().runTask(plugin, () ->
+                openFleaDemandInterceptGui(p, fleaBreakdown, fleaMats, fq, fv, ff, fEvents, fWin, "sellgui", true));
         }
     }
 
@@ -1735,12 +1832,21 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     public void onSellHandCommand(PlayerCommandPreprocessEvent event) {
         if (!enabled) return;
         String raw = event.getMessage().trim().toLowerCase(Locale.ROOT);
-        if (!raw.equals("/sellhand") && !raw.startsWith("/sellhand ")
-            && !raw.equals("/esgui:sellhand") && !raw.startsWith("/esgui:sellhand ")) {
-            return;
-        }
+        boolean isSellHand = raw.equals("/sellhand") || raw.startsWith("/sellhand ")
+            || raw.equals("/esgui:sellhand") || raw.startsWith("/esgui:sellhand ");
+        boolean isSellAll = raw.equals("/sellall") || raw.startsWith("/sellall ")
+            || raw.equals("/esgui:sellall") || raw.startsWith("/esgui:sellall ");
+        if (!isSellHand && !isSellAll) return;
+
         Player p = event.getPlayer();
         if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
+        String sourceCmd = isSellAll ? "sellall" : "sellhand";
+
+        if (isSellAll) {
+            handleSellAllIntercept(event, p, sourceCmd);
+            return;
+        }
+
         ItemStack held = p.getInventory().getItemInMainHand();
         if (held == null || held.getType() == Material.AIR) return;
         double shopSell = plugin.getShopSellUnitPublic(p, held);
@@ -1752,41 +1858,163 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 candidates.add(o);
             }
         }
-        if (candidates.isEmpty()) return;
+        if (!candidates.isEmpty()) {
+            candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+            double taxMult = 1.0 - (sellerTaxPercent / 100.0);
+            int avail = held.getAmount();
+            int takeQty = 0;
+            double ordersNet = 0.0;
+            for (BuyOrder o : candidates) {
+                if (avail <= 0) break;
+                double netUnit = round2(o.unitPrice * taxMult);
+                if (netUnit <= shopSell + 0.005) continue;
+                int take = Math.min(avail, o.getRemaining());
+                avail -= take;
+                takeQty += take;
+                ordersNet += take * netUnit;
+            }
+            if (takeQty > 0) {
+                event.setCancelled(true);
+                double vendorTotal = round2(takeQty * shopSell);
+                ordersNet = round2(ordersNet);
+                double extra = round2(ordersNet - vendorTotal);
+                playArm(p);
+                p.sendMessage(color("&8[&aOrders&8] &eStopped /sellhand — Buy Orders pay &a+"
+                    + plugin.fmtMoneyPublic(extra) + " &emore for &f" + takeQty + "× " + prettyItem(held) + "&e!"));
+                Map<String, Integer> breakdown = new LinkedHashMap<>();
+                breakdown.put(prettyItem(held), takeQty);
+                Set<Material> mats = Collections.singleton(held.getType());
+                openSellInterceptGui(p, breakdown, mats, takeQty, vendorTotal, ordersNet, "sellhand");
+                return;
+            }
+        }
+
+        // Check rolling 7d hot /flea demand for held item
+        DemandTracker dt = plugin.getDemandTrackerPublic();
+        if (dt == null || !dt.isEnabled() || dt.isTipsMuted(p.getUniqueId()) || !plugin.canListOnFleaPublic(p)) return;
+        double shopBuy = plugin.getShopBuyUnitPublic(p, held);
+        DemandTracker.Recommendation rec = dt.evaluateForFlea(
+            p, held, shopSell, shopBuy, plugin.getSaleTaxPercentPublic(), plugin.isFoundInRaidPublic(held));
+        if (rec == null) return;
+
+        event.setCancelled(true);
+        int qty = held.getAmount();
+        double vendorTotal = round2(qty * shopSell);
+        double fleaNet = round2(qty * rec.estNetUnitPrice);
+        playArm(p);
+        p.sendMessage(color("&8[&6Flea Market&8] &eStopped /sellhand — high " + dt.getWindowDays()
+            + "d demand! Est. &a+" + plugin.fmtMoneyPublic(rec.extraProfitTotal)
+            + " &emore on /flea for &f" + qty + "× " + prettyItem(held) + "&e!"));
+        Map<String, Integer> breakdown = new LinkedHashMap<>();
+        breakdown.put(prettyItem(held), qty);
+        Set<Material> mats = Collections.singleton(held.getType());
+        openFleaDemandInterceptGui(p, breakdown, mats, qty, vendorTotal, fleaNet,
+            rec.summary.totalEvents, dt.getWindowDays(), "sellhand", false);
+    }
+
+    private void handleSellAllIntercept(PlayerCommandPreprocessEvent event, Player p, String sourceCmd) {
+        // 1. Check active Buy Orders first
+        List<BuyOrder> candidates = new ArrayList<>();
+        Map<Long, Integer> remByOrder = new HashMap<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(p.getUniqueId()) && o.getRemaining() > 0) {
+                candidates.add(o);
+                remByOrder.put(o.id, o.getRemaining());
+            }
+        }
         candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
 
         double taxMult = 1.0 - (sellerTaxPercent / 100.0);
-        int avail = held.getAmount();
-        int takeQty = 0;
-        double ordersNet = 0.0;
-        for (BuyOrder o : candidates) {
-            if (avail <= 0) break;
-            double netUnit = round2(o.unitPrice * taxMult);
-            if (netUnit <= shopSell + 0.005) continue;
-            int take = Math.min(avail, o.getRemaining());
-            avail -= take;
-            takeQty += take;
-            ordersNet += take * netUnit;
-        }
-        if (takeQty <= 0) return;
+        int orderQty = 0;
+        double orderVendor = 0.0;
+        double orderNet = 0.0;
+        Map<String, Integer> orderBreakdown = new LinkedHashMap<>();
+        Set<Material> orderMats = new java.util.HashSet<>();
 
-        event.setCancelled(true);
-        double vendorTotal = round2(takeQty * shopSell);
-        ordersNet = round2(ordersNet);
-        double extra = round2(ordersNet - vendorTotal);
-        playArm(p);
-        p.sendMessage(color("&8[&aOrders&8] &eStopped /sellhand — Buy Orders pay &a+"
-            + plugin.fmtMoneyPublic(extra) + " &emore for &f" + takeQty + "× " + prettyItem(held) + "&e!"));
-        Map<String, Integer> breakdown = new LinkedHashMap<>();
-        breakdown.put(prettyItem(held), takeQty);
-        Set<Material> mats = Collections.singleton(held.getType());
-        openSellInterceptGui(p, breakdown, mats, takeQty, vendorTotal, ordersNet, false);
+        for (int s = 0; s < 36; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            double shopSell = plugin.getShopSellUnitPublic(p, it);
+            if (shopSell <= 0.0) continue;
+
+            int avail = it.getAmount();
+            int takeTotal = 0;
+            for (BuyOrder o : candidates) {
+                if (avail <= 0) break;
+                int rem = remByOrder.getOrDefault(o.id, 0);
+                if (rem <= 0) continue;
+                double netUnit = round2(o.unitPrice * taxMult);
+                if (netUnit <= shopSell + 0.005) continue;
+                if (!matchesOrderTemplate(o, it)) continue;
+                int take = Math.min(avail, rem);
+                avail -= take;
+                remByOrder.put(o.id, rem - take);
+                takeTotal += take;
+                orderNet += take * netUnit;
+            }
+            if (takeTotal > 0) {
+                orderQty += takeTotal;
+                orderVendor += takeTotal * shopSell;
+                orderBreakdown.merge(prettyItem(it), takeTotal, Integer::sum);
+                orderMats.add(it.getType());
+            }
+        }
+
+        if (orderQty > 0) {
+            event.setCancelled(true);
+            double extra = round2(orderNet - orderVendor);
+            playArm(p);
+            p.sendMessage(color("&8[&aOrders&8] &eStopped /sellall — Buy Orders pay &a+"
+                + plugin.fmtMoneyPublic(extra) + " &emore for &f" + orderQty + " item(s)&e!"));
+            openSellInterceptGui(p, orderBreakdown, orderMats, orderQty, round2(orderVendor), round2(orderNet), sourceCmd);
+            return;
+        }
+
+        // 2. Check rolling 7d hot /flea demand
+        DemandTracker dt = plugin.getDemandTrackerPublic();
+        if (dt == null || !dt.isEnabled() || dt.isTipsMuted(p.getUniqueId()) || !plugin.canListOnFleaPublic(p)) return;
+
+        int fleaQty = 0;
+        double fleaVendor = 0.0;
+        double fleaNet = 0.0;
+        int maxEvents = 0;
+        Map<String, Integer> fleaBreakdown = new LinkedHashMap<>();
+        Set<Material> fleaMats = new java.util.HashSet<>();
+        double fleaTax = plugin.getSaleTaxPercentPublic();
+
+        for (int s = 0; s < 36; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            double shopSell = plugin.getShopSellUnitPublic(p, it);
+            if (shopSell <= 0.0) continue;
+            double shopBuy = plugin.getShopBuyUnitPublic(p, it);
+            DemandTracker.Recommendation rec = dt.evaluateForFlea(
+                p, it, shopSell, shopBuy, fleaTax, plugin.isFoundInRaidPublic(it));
+            if (rec == null) continue;
+            fleaQty += it.getAmount();
+            fleaVendor += it.getAmount() * shopSell;
+            fleaNet += it.getAmount() * rec.estNetUnitPrice;
+            if (rec.summary.totalEvents > maxEvents) maxEvents = rec.summary.totalEvents;
+            fleaBreakdown.merge(prettyItem(it), it.getAmount(), Integer::sum);
+            fleaMats.add(it.getType());
+        }
+
+        if (fleaQty > 0) {
+            event.setCancelled(true);
+            double extra = round2(fleaNet - fleaVendor);
+            playArm(p);
+            p.sendMessage(color("&8[&6Flea Market&8] &eStopped /sellall — high " + dt.getWindowDays()
+                + "d demand! Est. &a+" + plugin.fmtMoneyPublic(extra) + " &emore on /flea!"));
+            openFleaDemandInterceptGui(p, fleaBreakdown, fleaMats, fleaQty, round2(fleaVendor), round2(fleaNet),
+                maxEvents, dt.getWindowDays(), sourceCmd, true);
+        }
     }
 
     private void openSellInterceptGui(Player p, Map<String, Integer> breakdown, Set<Material> targetMats,
-                                      int totalQty, double vendorTotal, double ordersNet, boolean fromSellGui) {
+                                      int totalQty, double vendorTotal, double ordersNet, String sourceCmd) {
+        boolean fromSellGui = "sellgui".equals(sourceCmd);
         double extra = round2(ordersNet - vendorTotal);
-        SellInterceptHolder h = new SellInterceptHolder(targetMats, fromSellGui);
+        SellInterceptHolder h = new SellInterceptHolder(targetMats, fromSellGui, sourceCmd);
         Inventory inv = Bukkit.createInventory(h, 27, color("&8Better Price on /orders!"));
         h.inv = inv;
 
@@ -1815,9 +2043,74 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 "&7Payout: &a" + plugin.fmtMoneyPublic(ordersNet) + " &8(after " + formatPlain(sellerTaxPercent) + "% tax)"
             )));
         inv.setItem(22, uiBtn(Material.ORANGE_CONCRETE, "&6Sell to /vendor Anyway",
-            Collections.singletonList("&7Grants a 15s bypass and reopens " + (fromSellGui ? "/sellgui" : "/sellhand"))));
+            Collections.singletonList("&7Grants a 15s bypass and reopens /" + sourceCmd)));
 
         p.openInventory(inv);
+    }
+
+    private void openFleaDemandInterceptGui(Player p, Map<String, Integer> breakdown, Set<Material> targetMats,
+                                            int totalQty, double vendorTotal, double fleaNet,
+                                            int demandEvents, int windowDays, String sourceCmd, boolean fromSellAll) {
+        double extra = round2(fleaNet - vendorTotal);
+        FleaDemandInterceptHolder h = new FleaDemandInterceptHolder(targetMats, sourceCmd, fromSellAll);
+        Inventory inv = Bukkit.createInventory(h, 27, color("&8Hot Demand on /flea!"));
+        h.inv = inv;
+
+        ItemStack pane = uiBtn(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+
+        List<String> lore = new ArrayList<>();
+        lore.add("&7Held back &f" + totalQty + " item(s) &7with strong " + windowDays + "d demand:");
+        int shown = 0;
+        for (Map.Entry<String, Integer> e : breakdown.entrySet()) {
+            if (shown >= 4) { lore.add("&8  ...and more"); break; }
+            lore.add("&8  • &f" + e.getValue() + "× " + e.getKey());
+            shown++;
+        }
+        lore.add("&8&m------------------------");
+        lore.add("&7Recent Activity: &6\uD83D\uDD25 " + demandEvents + "+ trade(s) in " + windowDays + "d");
+        lore.add("&7/vendor Payout: &c" + plugin.fmtMoneyPublic(vendorTotal));
+        lore.add("&7Est. /flea Net: &a" + plugin.fmtMoneyPublic(fleaNet));
+        lore.add("&7Est. Extra Profit: &a&l+" + plugin.fmtMoneyPublic(extra));
+
+        inv.setItem(11, uiBtn(Material.RED_CONCRETE, "&cKeep Items",
+            Collections.singletonList("&7Items are safely back in your inventory")));
+        inv.setItem(13, uiBtn(Material.BLAZE_POWDER, "&6&l\uD83D\uDD25 Hot Demand on /flea!", lore));
+        inv.setItem(15, uiBtn(Material.LIME_CONCRETE, "&a&l★ List on /flea Now!",
+            Arrays.asList(
+                "&7Moves these items into /flea sell",
+                "&7with auto-pricing ready to confirm!"
+            )));
+        inv.setItem(22, uiBtn(Material.ORANGE_CONCRETE, "&6Sell to /vendor Anyway",
+            Collections.singletonList("&7Grants a 15s bypass and runs /" + sourceCmd)));
+        inv.setItem(26, uiBtn(Material.GRAY_DYE, "&7Mute /flea Tips",
+            Arrays.asList(
+                "&7Hides hot-demand popups when selling.",
+                "&7Re-enable anytime with &f/flea tips"
+            )));
+
+        p.openInventory(inv);
+    }
+
+    private List<ItemStack> extractItemsFromInventory(Player p, Set<Material> targetMats, boolean allSlots) {
+        List<ItemStack> out = new ArrayList<>();
+        if (!allSlots) {
+            ItemStack held = p.getInventory().getItemInMainHand();
+            if (held != null && held.getType() != Material.AIR && targetMats.contains(held.getType())) {
+                out.add(held.clone());
+                p.getInventory().setItemInMainHand(null);
+            }
+            return out;
+        }
+        for (int s = 0; s < 36; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it == null || it.getType() == Material.AIR || !targetMats.contains(it.getType())) continue;
+            DemandTracker dt = plugin.getDemandTrackerPublic();
+            if (dt != null && !dt.isPlainDemandItem(it)) continue;
+            out.add(it.clone());
+            p.getInventory().setItem(s, null);
+        }
+        return out;
     }
 
     private List<SellPlanEntry> computeSellPlanFiltered(Player p, Set<Material> targetMats, boolean sellAll) {
@@ -2219,6 +2512,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         o.escrow = round2(Math.max(0.0, o.escrow - gross));
         o.pendingItems.addAll(accepted);
         plugin.getEconomyPublic().depositPlayer(seller, net);
+        if (plugin.getDemandTrackerPublic() != null) {
+            plugin.getDemandTrackerPublic().recordOrderDelivery(o.template, qty, gross);
+        }
 
         addNotice(o.ownerUuid, "&f" + seller.getName() + " &adelivered &f" + qty + "× " + prettyItem(o.template)
             + " &ato Order #" + o.id + "! Collect in &e/order&a.");
@@ -2497,11 +2793,27 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     private static final class SellInterceptHolder implements InventoryHolder {
         final Set<Material> targetMaterials;
         final boolean fromSellGui;
+        final String sourceCommand;
         boolean consumed = false;
         Inventory inv;
-        SellInterceptHolder(Set<Material> targetMaterials, boolean fromSellGui) {
+        SellInterceptHolder(Set<Material> targetMaterials, boolean fromSellGui, String sourceCommand) {
             this.targetMaterials = targetMaterials;
             this.fromSellGui = fromSellGui;
+            this.sourceCommand = sourceCommand;
+        }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class FleaDemandInterceptHolder implements InventoryHolder {
+        final Set<Material> targetMaterials;
+        final String sourceCommand;
+        final boolean fromSellAll;
+        boolean consumed = false;
+        Inventory inv;
+        FleaDemandInterceptHolder(Set<Material> targetMaterials, String sourceCommand, boolean fromSellAll) {
+            this.targetMaterials = targetMaterials;
+            this.sourceCommand = sourceCommand;
+            this.fromSellAll = fromSellAll;
         }
         @Override public Inventory getInventory() { return inv; }
     }

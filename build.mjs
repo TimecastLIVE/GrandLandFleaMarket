@@ -36,7 +36,7 @@ for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
   );
 }
 
-const outJar = path.join(distDir, 'GrandLandFleaMarket-1.9.5.jar');
+const outJar = path.join(distDir, 'GrandLandFleaMarket-1.9.6.jar');
 console.log('Packaging', outJar);
 execFileSync('jar', ['cf', outJar, '-C', buildDir, '.'], { stdio: 'inherit' });
 console.log('Built:', outJar, `(${fs.statSync(outJar).size} bytes)`);

@@ -65,6 +65,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private Economy economy;
     private OrdersManager ordersManager;
+    private DemandTracker demandTracker;
     private NamespacedKey uiButtonKey;
     private NamespacedKey fleshToLeatherKey;
     private File listingsFile;
@@ -154,6 +155,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             getCommand("flea").setTabCompleter(this);
         }
 
+        this.demandTracker = new DemandTracker(this);
+        this.demandTracker.enable();
+
         this.ordersManager = new OrdersManager(this);
         this.ordersManager.enable();
         for (String cmdName : new String[]{"orders", "order", "orderadmin"}) {
@@ -221,6 +225,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         pendingSetPrices.clear();
         pendingListingEdits.clear();
         if (ordersManager != null) ordersManager.disable();
+        if (demandTracker != null) demandTracker.disable();
         saveData();
     }
 
@@ -430,6 +435,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 return true;
             }
             loadSettings();
+            if (demandTracker != null) demandTracker.reload();
             if (ordersManager != null) ordersManager.reload();
             sender.sendMessage(color("&8[&6Flea Market&8] &aReloaded config.yml (require-property=" + requireProperty + ")."));
             return true;
@@ -534,6 +540,22 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return true;
         }
 
+        if (sub.equals("tips") || sub.equals("tip")) {
+            if (demandTracker == null) {
+                p.sendMessage(color("&8[&6Flea Market&8] &7Demand tips are currently unavailable."));
+                return true;
+            }
+            boolean muted = demandTracker.toggleTipsMuted(p.getUniqueId());
+            if (muted) {
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.75f);
+                p.sendMessage(color("&8[&6Flea Market&8] &eMuted /flea demand tips on /sellgui, /sellhand & /sellall. Run &f/flea tips &eto turn them back on."));
+            } else {
+                p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.3f);
+                p.sendMessage(color("&8[&6Flea Market&8] &aEnabled /flea demand tips on /sellgui, /sellhand & /sellall!"));
+            }
+            return true;
+        }
+
         p.sendMessage(color("&8&m-----------------------------------------------------"));
         p.sendMessage(color("&6&lGrand Land Flea Market &7(/flea)"));
         p.sendMessage(color("&7• &e/flea &7— Open searchable Flea Market GUI (cheapest first!)"));
@@ -544,6 +566,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.sendMessage(color("&7• &e/flea search <term> &7— Search items & enchantments"));
         p.sendMessage(color("&7• &e/flea seller <name> &7— Filter by seller &8| &e/flea my &7— Manage your listings"));
         p.sendMessage(color("&7• &e/flea pickup &7— Claim returned items &8| &e/flea rep &7— View Trader Rep & slots"));
+        p.sendMessage(color("&7• &e/flea tips &7— Toggle smart /flea demand tips on /sellgui & /sellall"));
         p.sendMessage(color("&8&m-----------------------------------------------------"));
         return true;
     }
@@ -628,7 +651,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            List<String> opts = new ArrayList<>(Arrays.asList("sell", "sellset", "fir", "search", "seller", "my", "pickup", "rep"));
+            List<String> opts = new ArrayList<>(Arrays.asList("sell", "sellset", "fir", "search", "seller", "my", "pickup", "rep", "tips"));
             if (sender.hasPermission("grandlandfleamarket.admin")) opts.add("reload");
             String pre = args[0].toLowerCase(Locale.ROOT);
             opts.removeIf(s -> !s.startsWith(pre));
@@ -948,6 +971,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
             lore.add(color("&7Available: &b&l" + group.size() + " offers &8(" + totalItems + " total items, "
                 + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
+            if (demandTracker != null && demandTracker.isPlainDemandItem(cheapest.item)) {
+                DemandTracker.DemandSummary ds = demandTracker.getSummary(cheapest.item.getType());
+                if (ds != null && ds.totalEvents >= demandTracker.getMinEvents()) {
+                    double avg = ds.avgFleaUnitPrice > 0.0 ? ds.avgFleaUnitPrice : ds.avgAllUnitPrice;
+                    lore.add(color("&6\uD83D\uDD25 " + demandTracker.getWindowDays() + "d Demand: &e"
+                        + ds.totalEvents + " trade" + (ds.totalEvents == 1 ? "" : "s")
+                        + " &8(avg " + formatMoney(avg) + "/ea)"));
+                }
+            }
             lore.add(color("&eClick to Browse All Offers →"));
             meta.setLore(lore);
             display.setItemMeta(meta);
@@ -1028,6 +1060,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double shopBuyUnit = getShopUnitBuyPrice(viewer, next.item);
             if (shopBuyUnit > 0.0) {
                 lore.add(color(formatShopCompareLine(unitPrice, shopBuyUnit)));
+            }
+            if (demandTracker != null && demandTracker.isPlainDemandItem(next.item)) {
+                DemandTracker.DemandSummary ds = demandTracker.getSummary(next.item.getType());
+                if (ds != null && ds.totalEvents >= demandTracker.getMinEvents()) {
+                    double avg = ds.avgFleaUnitPrice > 0.0 ? ds.avgFleaUnitPrice : ds.avgAllUnitPrice;
+                    lore.add(color("&6\uD83D\uDD25 " + demandTracker.getWindowDays() + "d Demand: &e"
+                        + ds.totalEvents + " trade" + (ds.totalEvents == 1 ? "" : "s")
+                        + " &8(avg " + formatMoney(avg) + "/ea)"));
+                }
             }
             if (uniqueSellers.size() > 1) {
                 lore.add(color("&7Next Seller: &e" + next.sellerName + " &8(&6★ Rep " + getRepLevel(next.seller)
@@ -1532,6 +1573,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             TraderProfile prof = getProfile(l.seller);
             if (full) prof.completedSales++;
             prof.totalVolume = round2(prof.totalVolume + charge);
+            if (demandTracker != null) {
+                demandTracker.recordFleaSale(template, take, charge);
+            }
 
             sellerPayouts.merge(l.seller, sellerGets, (a, b) -> round2(a + b));
             sellerItemsSold.merge(l.seller, take, Integer::sum);
@@ -3979,6 +4023,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             TraderProfile prof = getProfile(l.seller);
             prof.completedSales++;
             prof.totalVolume = round2(prof.totalVolume + l.price);
+            if (demandTracker != null && !l.isBundle()) {
+                demandTracker.recordFleaSale(l.item, l.item.getAmount(), l.price);
+            }
 
             for (ItemStack bi : l.bundleItems) {
                 returnItemSafely(p, bi.clone());
@@ -4341,5 +4388,28 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     void returnItemSafelyPublic(Player p, ItemStack item) {
         returnItemSafely(p, item);
+    }
+
+    DemandTracker getDemandTrackerPublic() {
+        return demandTracker;
+    }
+
+    double getSaleTaxPercentPublic() {
+        return saleTaxPercent;
+    }
+
+    boolean isFoundInRaidPublic(ItemStack item) {
+        return isFoundInRaid(item);
+    }
+
+    boolean canListOnFleaPublic(Player p) {
+        if (!p.hasPermission("grandlandfleamarket.sell") && !p.hasPermission("grandlandfleamarket.admin")) {
+            return false;
+        }
+        return !requireProperty || hasActiveProperty(p.getUniqueId());
+    }
+
+    void openSellDropGuiPublic(Player p, List<ItemStack> prefill) {
+        openSellDropGui(p, prefill);
     }
 }

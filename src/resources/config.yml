@@ -127,3 +127,21 @@ orders:
   broadcast-new-orders: true
   broadcast-cooldown-seconds: 30
   unpack-shulker-boxes: true
+
+# =====================================================================
+# Rolling 7-Day Demand Tracker & Smart /flea Recommendations
+# Warns before /sellgui, /sellhand, or /sellall if an item has proven
+# demand and would earn significantly more on /flea.
+# =====================================================================
+demand:
+  enabled: true
+  # Rolling lookback window (days) for /flea sales, /order deliveries & /vendor buys
+  window-days: 7
+  # Minimum recorded trades inside window before recommending /flea
+  min-events: 2
+  # Must net at least this % more than /vendor Sell (after /flea tax)
+  min-profit-percent: 25.0
+  # Must earn at least this many extra coins across the stack being sold
+  min-extra-profit: 15.0
+  # Fallback target discount below /vendor Buy when no recent /flea sales exist
+  vendor-undercut-percent: 15.0

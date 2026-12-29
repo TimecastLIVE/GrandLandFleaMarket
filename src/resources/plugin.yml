@@ -1,5 +1,5 @@
 name: GrandLandFleaMarket
-version: 1.9.5
+version: 1.9.6
 main: com.grandland.fleamarket.GrandLandFleaMarketPlugin
 api-version: '1.21'
 depend:
@@ -12,7 +12,7 @@ author: GrandLand
 commands:
   flea:
     description: Open and trade on the Grand Land Player Flea Market
-    usage: /flea [sell [price]|search <term>|seller <player>|my|pickup|rep|reload]
+    usage: /flea [sell [price]|search <term>|seller <player>|my|pickup|rep|tips|reload]
     aliases: [fm, fmarket, fleamarket]
   orders:
     description: Browse and deliver to player Buy Orders
