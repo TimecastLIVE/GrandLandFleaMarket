@@ -2183,6 +2183,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double xpUnitPrice = vanillaBottleBuy > 0.0 ? (vanillaBottleBuy / 7.0) : 2.0;
             chosenUnit = storedXp * xpUnitPrice * (1.0 - (shopDiscountPercent / 100.0));
             reason = String.format(Locale.US, "%,d XP (%s below /shop XP)", storedXp, formatPercent(shopDiscountPercent));
+        } else if (estimateExtractionKeyValue(stack) > 0.0) {
+            // Priority 2a-key: Extraction Keys BEFORE Enchanted Gear (keys have a cosmetic glow enchant!)
+            double keyVal = estimateExtractionKeyValue(stack);
+            chosenUnit = keyVal;
+            if (isPartiallyUsedExtractionKey(stack)) {
+                String kTier = getExtractionKeyTier(stack);
+                reason = "Used Key (" + getExtractionKeyUses(stack) + "/" + getExtractionKeyMaxUses(kTier) + " uses)";
+            } else {
+                reason = "Extraction Key Estimate";
+            }
         } else if (stack.getType() == Material.ENCHANTED_BOOK) {
             // Priority 2a: If /shop sells this exact book, undercut /shop directly; otherwise use live /shop-backed multi-enchant math!
             if (shopBuyUnit > 0.0) {
@@ -2212,23 +2222,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             reason = durPct < 100
                 ? formatPercent(shopDiscountPercent) + " below /shop (" + durPct + "% dur)"
                 : formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
-        } else {
-            // Priority 3: Known Extraction Keys baseline (if no /flea listing exists yet)
-            double keyVal = estimateExtractionKeyValue(stack);
-            if (keyVal > 0.0) {
-                chosenUnit = keyVal;
-                if (isPartiallyUsedExtractionKey(stack)) {
-                    String kTier = getExtractionKeyTier(stack);
-                    reason = "Used Key (" + getExtractionKeyUses(stack) + "/" + getExtractionKeyMaxUses(kTier) + " uses)";
-                } else {
-                    reason = "Extraction Key Estimate";
-                }
-            }
         }
 
         if (chosenUnit > 0.0) {
-            // Never auto-price above /shop buy price when /shop sells this exact item!
-            if (shopBuyUnit > 0.0) {
+            // Never auto-price above /shop buy price when /shop sells this exact item (skip custom Extraction Keys)!
+            if (shopBuyUnit > 0.0 && estimateExtractionKeyValue(stack) <= 0.0) {
                 int durPct = (!hasAnyEnchantments(stack)) ? getDurabilityPercent(stack) : 100;
                 double durMult = (!hasAnyEnchantments(stack)) ? getUnenchantedDurabilityMultiplier(stack) : 1.0;
                 double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult;
