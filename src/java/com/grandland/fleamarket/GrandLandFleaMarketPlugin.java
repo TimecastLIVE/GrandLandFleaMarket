@@ -106,6 +106,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private Method esguiGetSellPrice;
     private Method esguiBuyPriceGetPrices;
     private Method esguiSellPriceGetPrices;
+    private Method esguiGetItemBuyPriceGlobal;
+    private Method esguiGetItemSellPriceGlobal;
     private boolean esguiReady;
 
     // Data
@@ -315,6 +317,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     this.esguiGetBuyPrice = null;
                 }
             }
+            // Permission-agnostic fallbacks so items in rank-gated /shop sections (e.g. redstone, enchanting)
+            // still auto-price cleanly for lower-rank players in /flea bulk sell and /orders.
+            try {
+                this.esguiGetItemBuyPriceGlobal = hookClass.getMethod("getItemBuyPrice", ItemStack.class);
+            } catch (Exception ignored) {
+                this.esguiGetItemBuyPriceGlobal = null;
+            }
+            try {
+                this.esguiGetItemSellPriceGlobal = hookClass.getMethod("getItemSellPrice", ItemStack.class);
+            } catch (Exception ignored) {
+                this.esguiGetItemSellPriceGlobal = null;
+            }
             this.esguiReady = true;
         } catch (Exception e) {
             this.esguiReady = false;
@@ -324,20 +338,28 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     @SuppressWarnings("unchecked")
     private double getShopUnitBuyPrice(OfflinePlayer p, ItemStack sample) {
-        if (!esguiReady || esguiGetBuyPrice == null || sample == null || sample.getType() == Material.AIR) return -1.0;
+        if (!esguiReady || sample == null || sample.getType() == Material.AIR) return -1.0;
         try {
             ItemStack one = sample.clone();
             one.setAmount(1);
-            if (esguiBuyPriceGetPrices != null) {
-                Optional<?> opt = (Optional<?>) esguiGetBuyPrice.invoke(null, p, one);
-                if (opt == null || opt.isEmpty()) return -1.0;
-                Map<?, Double> prices = (Map<?, Double>) esguiBuyPriceGetPrices.invoke(opt.get());
-                if (prices == null || prices.isEmpty()) return -1.0;
-                for (Double val : prices.values()) {
-                    if (val != null && val > 0.0) return val;
+            if (esguiGetBuyPrice != null) {
+                if (esguiBuyPriceGetPrices != null) {
+                    Optional<?> opt = (Optional<?>) esguiGetBuyPrice.invoke(null, p, one);
+                    if (opt != null && opt.isPresent()) {
+                        Map<?, Double> prices = (Map<?, Double>) esguiBuyPriceGetPrices.invoke(opt.get());
+                        if (prices != null && !prices.isEmpty()) {
+                            for (Double val : prices.values()) {
+                                if (val != null && val > 0.0) return val;
+                            }
+                        }
+                    }
+                } else if (p instanceof Player online) {
+                    Object res = esguiGetBuyPrice.invoke(null, online, one);
+                    if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
                 }
-            } else if (p instanceof Player online) {
-                Object res = esguiGetBuyPrice.invoke(null, online, one);
+            }
+            if (esguiGetItemBuyPriceGlobal != null) {
+                Object res = esguiGetItemBuyPriceGlobal.invoke(null, one);
                 if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
             }
         } catch (Throwable ignored) {
@@ -347,16 +369,24 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     @SuppressWarnings("unchecked")
     private double getShopUnitSellPrice(OfflinePlayer p, ItemStack sample) {
-        if (!esguiReady || esguiGetSellPrice == null || sample == null || sample.getType() == Material.AIR) return -1.0;
+        if (!esguiReady || sample == null || sample.getType() == Material.AIR) return -1.0;
         try {
             ItemStack one = sample.clone();
             one.setAmount(1);
-            Optional<?> opt = (Optional<?>) esguiGetSellPrice.invoke(null, p, one);
-            if (opt == null || opt.isEmpty()) return -1.0;
-            Map<?, Double> prices = (Map<?, Double>) esguiSellPriceGetPrices.invoke(opt.get());
-            if (prices == null || prices.isEmpty()) return -1.0;
-            for (Double val : prices.values()) {
-                if (val != null && val > 0.0) return val;
+            if (esguiGetSellPrice != null) {
+                Optional<?> opt = (Optional<?>) esguiGetSellPrice.invoke(null, p, one);
+                if (opt != null && opt.isPresent()) {
+                    Map<?, Double> prices = (Map<?, Double>) esguiSellPriceGetPrices.invoke(opt.get());
+                    if (prices != null && !prices.isEmpty()) {
+                        for (Double val : prices.values()) {
+                            if (val != null && val > 0.0) return val;
+                        }
+                    }
+                }
+            }
+            if (esguiGetItemSellPriceGlobal != null) {
+                Object res = esguiGetItemSellPriceGlobal.invoke(null, one);
+                if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
             }
         } catch (Throwable ignored) {
         }
