@@ -24,6 +24,7 @@ import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -107,6 +108,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
     // Pending chat inputs
     private final Map<UUID, PendingChatInput> pendingChat = new ConcurrentHashMap<>();
+    // Short bypass when player clicks "Sell to /vendor Anyway"
+    private final Map<UUID, Long> sellBypassUntil = new ConcurrentHashMap<>();
 
     public OrdersManager(GrandLandFleaMarketPlugin plugin) {
         this.plugin = plugin;
@@ -1583,7 +1586,220 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 executeSellPlan(p, sh);
                 p.closeInventory();
             }
+            return;
         }
+
+        if (holder instanceof SellInterceptHolder ih) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot == 11) {
+                playDown(p);
+                p.closeInventory();
+                return;
+            }
+            if (slot == 15 && !ih.consumed) {
+                ih.consumed = true;
+                List<SellPlanEntry> fresh = computeSellPlanFiltered(p, ih.targetMaterials, ih.fromSellGui);
+                if (fresh.isEmpty()) {
+                    playError(p);
+                    p.sendMessage(color("&eThose buy orders were just filled! Your items are safe in your inventory."));
+                } else {
+                    executeSellPlanEntries(p, fresh, ih.fromSellGui);
+                }
+                p.closeInventory();
+                return;
+            }
+            if (slot == 22 && !ih.consumed) {
+                ih.consumed = true;
+                sellBypassUntil.put(p.getUniqueId(), System.currentTimeMillis() + 15_000L);
+                playClick(p);
+                final String cmd = ih.fromSellGui ? "sellgui" : "sellhand";
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    p.closeInventory();
+                    p.performCommand(cmd);
+                });
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onSellGuiClose(InventoryCloseEvent event) {
+        if (!enabled) return;
+        if (!(event.getPlayer() instanceof Player p)) return;
+        Inventory top = event.getView().getTopInventory();
+        if (top.getHolder() != null) return;
+        String stripped = ChatColor.stripColor(event.getView().getTitle());
+        if (stripped == null || !stripped.trim().equalsIgnoreCase("SellGUI")) return;
+        if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
+
+        List<BuyOrder> candidates = new ArrayList<>();
+        Map<Long, Integer> remByOrder = new HashMap<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(p.getUniqueId()) && o.getRemaining() > 0) {
+                candidates.add(o);
+                remByOrder.put(o.id, o.getRemaining());
+            }
+        }
+        if (candidates.isEmpty()) return;
+        candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+
+        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
+        int totalQty = 0;
+        double totalVendor = 0.0;
+        double totalOrdersNet = 0.0;
+        Map<String, Integer> breakdown = new LinkedHashMap<>();
+        Set<Material> targetMats = new java.util.HashSet<>();
+        List<ItemStack> heldBack = new ArrayList<>();
+
+        for (int s = 0; s < top.getSize(); s++) {
+            ItemStack it = top.getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            double shopSell = plugin.getShopSellUnitPublic(p, it);
+            if (shopSell <= 0.0) continue;
+
+            int avail = it.getAmount();
+            int takeTotal = 0;
+            for (BuyOrder o : candidates) {
+                if (avail <= 0) break;
+                int rem = remByOrder.getOrDefault(o.id, 0);
+                if (rem <= 0) continue;
+                double netOrderUnit = round2(o.unitPrice * taxMult);
+                if (netOrderUnit <= shopSell + 0.005) continue;
+                if (!matchesOrderTemplate(o, it)) continue;
+
+                int take = Math.min(avail, rem);
+                avail -= take;
+                remByOrder.put(o.id, rem - take);
+                takeTotal += take;
+                totalOrdersNet += take * netOrderUnit;
+            }
+
+            if (takeTotal > 0) {
+                ItemStack piece = it.clone();
+                piece.setAmount(takeTotal);
+                heldBack.add(piece);
+                if (takeTotal >= it.getAmount()) top.setItem(s, null);
+                else {
+                    it.setAmount(it.getAmount() - takeTotal);
+                    top.setItem(s, it);
+                }
+                totalQty += takeTotal;
+                totalVendor += takeTotal * shopSell;
+                breakdown.merge(prettyItem(piece), takeTotal, Integer::sum);
+                targetMats.add(piece.getType());
+            }
+        }
+
+        if (totalQty > 0) {
+            for (ItemStack hb : heldBack) plugin.returnItemSafelyPublic(p, hb);
+            double extra = round2(totalOrdersNet - totalVendor);
+            playArm(p);
+            p.sendMessage(color("&8[&aOrders&8] &eHeld back &f" + totalQty + " item(s) &efrom /sellgui — Buy Orders pay &a+"
+                + plugin.fmtMoneyPublic(extra) + " &emore (after " + formatPlain(sellerTaxPercent) + "% tax)!"));
+            final int fQty = totalQty;
+            final double fVendor = round2(totalVendor);
+            final double fOrders = round2(totalOrdersNet);
+            Bukkit.getScheduler().runTask(plugin, () ->
+                openSellInterceptGui(p, breakdown, targetMats, fQty, fVendor, fOrders, true));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onSellHandCommand(PlayerCommandPreprocessEvent event) {
+        if (!enabled) return;
+        String raw = event.getMessage().trim().toLowerCase(Locale.ROOT);
+        if (!raw.equals("/sellhand") && !raw.startsWith("/sellhand ")
+            && !raw.equals("/esgui:sellhand") && !raw.startsWith("/esgui:sellhand ")) {
+            return;
+        }
+        Player p = event.getPlayer();
+        if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
+        ItemStack held = p.getInventory().getItemInMainHand();
+        if (held == null || held.getType() == Material.AIR) return;
+        double shopSell = plugin.getShopSellUnitPublic(p, held);
+        if (shopSell <= 0.0) return;
+
+        List<BuyOrder> candidates = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(p.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, held)) {
+                candidates.add(o);
+            }
+        }
+        if (candidates.isEmpty()) return;
+        candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+
+        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
+        int avail = held.getAmount();
+        int takeQty = 0;
+        double ordersNet = 0.0;
+        for (BuyOrder o : candidates) {
+            if (avail <= 0) break;
+            double netUnit = round2(o.unitPrice * taxMult);
+            if (netUnit <= shopSell + 0.005) continue;
+            int take = Math.min(avail, o.getRemaining());
+            avail -= take;
+            takeQty += take;
+            ordersNet += take * netUnit;
+        }
+        if (takeQty <= 0) return;
+
+        event.setCancelled(true);
+        double vendorTotal = round2(takeQty * shopSell);
+        ordersNet = round2(ordersNet);
+        double extra = round2(ordersNet - vendorTotal);
+        playArm(p);
+        p.sendMessage(color("&8[&aOrders&8] &eStopped /sellhand — Buy Orders pay &a+"
+            + plugin.fmtMoneyPublic(extra) + " &emore for &f" + takeQty + "× " + prettyItem(held) + "&e!"));
+        Map<String, Integer> breakdown = new LinkedHashMap<>();
+        breakdown.put(prettyItem(held), takeQty);
+        Set<Material> mats = Collections.singleton(held.getType());
+        openSellInterceptGui(p, breakdown, mats, takeQty, vendorTotal, ordersNet, false);
+    }
+
+    private void openSellInterceptGui(Player p, Map<String, Integer> breakdown, Set<Material> targetMats,
+                                      int totalQty, double vendorTotal, double ordersNet, boolean fromSellGui) {
+        double extra = round2(ordersNet - vendorTotal);
+        SellInterceptHolder h = new SellInterceptHolder(targetMats, fromSellGui);
+        Inventory inv = Bukkit.createInventory(h, 27, color("&8Better Price on /orders!"));
+        h.inv = inv;
+
+        ItemStack pane = uiBtn(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+
+        List<String> lore = new ArrayList<>();
+        lore.add("&7Held back &f" + totalQty + " item(s) &7worth more on /orders:");
+        int shown = 0;
+        for (Map.Entry<String, Integer> e : breakdown.entrySet()) {
+            if (shown >= 4) { lore.add("&8  ...and more"); break; }
+            lore.add("&8  • &f" + e.getValue() + "× " + e.getKey());
+            shown++;
+        }
+        lore.add("&8&m------------------------");
+        lore.add("&7/vendor Payout: &c" + plugin.fmtMoneyPublic(vendorTotal));
+        lore.add("&7/orders Net (" + formatPlain(sellerTaxPercent) + "% tax): &a" + plugin.fmtMoneyPublic(ordersNet));
+        lore.add("&7Extra Profit: &a&l+" + plugin.fmtMoneyPublic(extra));
+
+        inv.setItem(11, uiBtn(Material.RED_CONCRETE, "&cKeep Items",
+            Collections.singletonList("&7Items are safely back in your inventory")));
+        inv.setItem(13, uiBtn(Material.EMERALD, "&a&l★ +" + plugin.fmtMoneyPublic(extra) + " Extra on /orders!", lore));
+        inv.setItem(15, uiBtn(Material.LIME_CONCRETE, "&a&l★ Sell to Buy Orders Now!",
+            Arrays.asList(
+                "&7Fills the highest-paying Buy Orders",
+                "&7Payout: &a" + plugin.fmtMoneyPublic(ordersNet) + " &8(after " + formatPlain(sellerTaxPercent) + "% tax)"
+            )));
+        inv.setItem(22, uiBtn(Material.ORANGE_CONCRETE, "&6Sell to /vendor Anyway",
+            Collections.singletonList("&7Grants a 15s bypass and reopens " + (fromSellGui ? "/sellgui" : "/sellhand"))));
+
+        p.openInventory(inv);
+    }
+
+    private List<SellPlanEntry> computeSellPlanFiltered(Player p, Set<Material> targetMats, boolean sellAll) {
+        List<SellPlanEntry> full = computeSellPlan(p, sellAll);
+        List<SellPlanEntry> out = new ArrayList<>();
+        for (SellPlanEntry e : full) {
+            if (targetMats.contains(e.order.template.getType())) out.add(e);
+        }
+        return out;
     }
 
     @EventHandler
@@ -1929,16 +2145,20 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     }
 
     private void executeSellPlan(Player p, OrderSellConfirmHolder sh) {
+        executeSellPlanEntries(p, sh.plan, sh.sellAll);
+    }
+
+    private void executeSellPlanEntries(Player p, List<SellPlanEntry> plan, boolean sellAll) {
         int totalQty = 0;
         double totalNet = 0.0;
-        for (SellPlanEntry entry : sh.plan) {
+        for (SellPlanEntry entry : plan) {
             BuyOrder o = orders.get(entry.order.id);
             if (o == null || o.getRemaining() <= 0) continue;
             int need = Math.min(entry.qty, o.getRemaining());
             int moved = 0;
             List<ItemStack> taken = new ArrayList<>();
             for (int s = 0; s < 36 && moved < need; s++) {
-                if (!sh.sellAll && s != p.getInventory().getHeldItemSlot()) continue;
+                if (!sellAll && s != p.getInventory().getHeldItemSlot()) continue;
                 ItemStack it = p.getInventory().getItem(s);
                 if (!matchesOrderTemplate(o, it)) continue;
                 int take = Math.min(it.getAmount(), need - moved);
@@ -2243,6 +2463,18 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             this.sellAll = sellAll;
             this.plan = plan;
             this.netPayout = netPayout;
+        }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class SellInterceptHolder implements InventoryHolder {
+        final Set<Material> targetMaterials;
+        final boolean fromSellGui;
+        boolean consumed = false;
+        Inventory inv;
+        SellInterceptHolder(Set<Material> targetMaterials, boolean fromSellGui) {
+            this.targetMaterials = targetMaterials;
+            this.fromSellGui = fromSellGui;
         }
         @Override public Inventory getInventory() { return inv; }
     }
