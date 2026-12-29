@@ -87,13 +87,13 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
     // Config
     private boolean enabled = true;
-    private double defaultMarkupPercent = 10.0;
+    private double defaultMarkupPercent = 25.0;
     private double minPrice = 0.01;
     private double maxPrice = 100000000.0;
     private int maxAmount = 100000;
     private int maxOpenOrders = 50;
     private int defaultDurationDays = 30;
-    private double sellerTaxPercent = 0.0;
+    private double sellerTaxPercent = 5.0;
     private boolean broadcastNewOrders = true;
     private int broadcastCooldownSeconds = 30;
     private boolean unpackShulkerBoxes = true;
@@ -658,9 +658,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 p.sendMessage(color("&8[&aOrders&8] &fCommands:"));
                 p.sendMessage(color("  &e/orders &7— Browse open buy orders & deliver"));
                 p.sendMessage(color("  &e/orders sell [all] &7— Instant-sell to best open orders"));
-                p.sendMessage(color("  &e/orders price &7— Check suggested +10% price for held item"));
+                p.sendMessage(color("  &e/orders price &7— Check suggested +" + formatPlain(defaultMarkupPercent) + "% price for held item"));
                 p.sendMessage(color("  &e/order &7— Manage your orders & collect items"));
-                p.sendMessage(color("  &e/order new &7— Create a buy order (auto-priced at /vendor sell +10%)"));
+                p.sendMessage(color("  &e/order new &7— Create a buy order (auto-priced at /vendor sell +" + formatPlain(defaultMarkupPercent) + "%)"));
                 return true;
             }
             // Treat unknown arg as search query
@@ -1094,7 +1094,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (shopSell > 0) {
             double pct = ((h.unitPrice - shopSell) / shopSell) * 100.0;
             insightLore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(shopSell) + "/ea"));
-            insightLore.add(color("&7Default (+10%): &a" + plugin.fmtMoneyPublic(sug.price) + "/ea"));
+            insightLore.add(color("&7Default (+" + formatPlain(defaultMarkupPercent) + "%): &a" + plugin.fmtMoneyPublic(sug.price) + "/ea"));
             insightLore.add(color("&7Your Bid: " + (h.unitPrice < shopSell - 0.005 ? "&c" : "&a")
                 + (pct >= 0 ? "+" : "") + formatPlain(pct) + "% vs /vendor sell"));
             if (h.unitPrice < shopSell - 0.005) {
@@ -1128,7 +1128,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         inv.setItem(23, uiBtn(Material.GREEN_STAINED_GLASS_PANE, "&a+10%", Collections.singletonList("&7Raise unit price by 10%")));
         inv.setItem(24, uiBtn(Material.EMERALD_BLOCK, "&a&l+25%", Collections.singletonList("&7Raise unit price by 25%")));
         inv.setItem(25, uiBtn(Material.NETHER_STAR,
-            bestOpen > 0 ? "&6Outbid Best (+1%)" : "&7Reset to Default (+10%)",
+            bestOpen > 0 ? "&6Outbid Best (+1%)" : "&7Reset to Default (+" + formatPlain(defaultMarkupPercent) + "%)",
             Collections.singletonList(bestOpen > 0
                 ? "&7Set to &6" + plugin.fmtMoneyPublic(round2(bestOpen * 1.01)) + "/ea"
                 : "&7Reset to &a" + plugin.fmtMoneyPublic(sug.price) + "/ea")));

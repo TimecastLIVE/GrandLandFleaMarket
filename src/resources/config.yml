@@ -111,19 +111,19 @@ auto-price:
 
 # =====================================================================
 # Integrated Buy Orders (/orders, /order)
-# Automatically defaults new buy orders to +10% above live /vendor sell!
+# Automatically defaults new buy orders to +25% above live /vendor sell!
 # =====================================================================
 orders:
   enabled: true
-  # Default markup above live EconomyShopGUI /vendor sell price (10.0 = +10%)
-  default-markup-percent: 10.0
+  # Default markup above live EconomyShopGUI /vendor sell price (25.0 = +25%)
+  default-markup-percent: 25.0
   min-price: 0.01
   max-price: 100000000.0
   max-amount: 100000
   max-open-orders: 50
   default-duration-days: 30
-  # 0.0 = 0% tax on Buy Order deliveries
-  seller-tax-percent: 0.0
+  # 5.0 = 5% seller tax on Buy Order deliveries (matches /flea; physical /pshop stays 0%!)
+  seller-tax-percent: 5.0
   broadcast-new-orders: true
   broadcast-cooldown-seconds: 30
   unpack-shulker-boxes: true
