@@ -30,6 +30,7 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.CrossbowMeta;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
@@ -1631,6 +1632,31 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (h != null && !h.getClass().getName().startsWith("me.gypopo.economyshopgui")) return;
         String stripped = ChatColor.stripColor(event.getView().getTitle());
         if (stripped == null || !stripped.toLowerCase(Locale.ROOT).contains("sellgui")) return;
+
+        // Auto-unload charged crossbows inside /sellgui so both the crossbow and arrow/firework sell
+        for (int s = 0; s < top.getSize(); s++) {
+            ItemStack it = top.getItem(s);
+            if (it == null || it.getType() != Material.CROSSBOW) continue;
+            if (!(it.getItemMeta() instanceof CrossbowMeta cm) || !cm.hasChargedProjectiles()) continue;
+            List<ItemStack> projs = new ArrayList<>(cm.getChargedProjectiles());
+            cm.setChargedProjectiles(null);
+            it.setItemMeta(cm);
+            top.setItem(s, it);
+            for (ItemStack proj : projs) {
+                if (proj == null || proj.getType() == Material.AIR) continue;
+                int emptySlot = -1;
+                for (int es = 0; es < top.getSize(); es++) {
+                    ItemStack existing = top.getItem(es);
+                    if (existing == null || existing.getType() == Material.AIR) {
+                        emptySlot = es;
+                        break;
+                    }
+                }
+                if (emptySlot >= 0) top.setItem(emptySlot, proj);
+                else plugin.returnItemSafelyPublic(p, proj);
+            }
+        }
+
         if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
 
         List<BuyOrder> candidates = new ArrayList<>();
