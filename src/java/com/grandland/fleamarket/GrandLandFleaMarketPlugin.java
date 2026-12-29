@@ -2402,8 +2402,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         if (chosenUnit > 0.0) {
-            // Never auto-price above /shop buy price when /shop sells this exact item (skip custom Extraction Keys & Mount Bridles)!
-            if (shopBuyUnit > 0.0 && estimateExtractionKeyValue(stack) <= 0.0 && estimateMountBridleValue(stack) <= 0.0) {
+            // Never auto-price above /shop buy price when /shop sells this exact item
+            // (skip enchanted gear, custom Extraction Keys & Mount Bridles so enchant/artifact value is never wiped!)
+            boolean isEnchantedGear = hasAnyEnchantments(stack) && stack.getType() != Material.ENCHANTED_BOOK;
+            if (shopBuyUnit > 0.0 && !isEnchantedGear && estimateExtractionKeyValue(stack) <= 0.0 && estimateMountBridleValue(stack) <= 0.0) {
                 int durPct = (!hasAnyEnchantments(stack)) ? getDurabilityPercent(stack) : 100;
                 double durMult = (!hasAnyEnchantments(stack)) ? getUnenchantedDurabilityMultiplier(stack) : 1.0;
                 double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult;
@@ -2436,8 +2438,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         ItemMeta meta = item.getItemMeta();
         if (meta == null || !meta.hasEnchants()) return -1.0;
 
-        double baseItemVal = shopBuyUnit > 0.0
-            ? shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0))
+        // EconomyShopGUI returns -1 for enchanted items when enchanted-variants is false,
+        // so look up the unenchanted base item's live /vendor price before falling back to material estimates!
+        double cleanBaseBuy = shopBuyUnit > 0.0
+            ? shopBuyUnit
+            : getShopUnitBuyPrice(p, new ItemStack(item.getType()));
+
+        double baseItemVal = cleanBaseBuy > 0.0
+            ? cleanBaseBuy * (1.0 - (shopDiscountPercent / 100.0))
             : estimateGearBaseMaterialValue(item.getType());
 
         double enchVal = computeEnchantBundleValue(p, meta.getEnchants(), false) * gearEnchantTierMultiplier(item.getType());
@@ -2513,8 +2521,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         for (Map.Entry<Enchantment, Integer> e : enchants.entrySet()) {
             Enchantment ench = e.getKey();
             int lvl = Math.max(1, e.getValue());
-            String name = ench.getName() != null ? ench.getName().toUpperCase(Locale.ROOT) : "DEFAULT";
-            if (name.contains("CURSE") || name.equals("BINDING_CURSE") || name.equals("VANISHING_CURSE")) {
+            Object keyObj = ench.getKey();
+            String rawKey = keyObj != null ? String.valueOf(keyObj) : "";
+            int colonIdx = rawKey.indexOf(':');
+            String modernKey = (colonIdx >= 0 ? rawKey.substring(colonIdx + 1) : rawKey).toUpperCase(Locale.ROOT);
+            String legacyName = ench.getName() != null ? ench.getName().toUpperCase(Locale.ROOT) : "";
+            if (modernKey.contains("CURSE") || legacyName.contains("CURSE")
+                    || legacyName.equals("BINDING_CURSE") || legacyName.equals("VANISHING_CURSE")) {
                 hasCurse = true;
                 continue;
             }
@@ -2523,7 +2536,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             if (shopVal > 0.0) {
                 val = shopVal;
             } else {
-                double base = enchantValues.getOrDefault(name, enchantValues.getOrDefault("DEFAULT", 500.0));
+                Double mapped = !modernKey.isEmpty() ? enchantValues.get(modernKey) : null;
+                if (mapped == null && !legacyName.isEmpty()) mapped = enchantValues.get(legacyName);
+                double base = mapped != null ? mapped : enchantValues.getOrDefault("DEFAULT", 500.0);
                 val = base * Math.pow(enchantLevelMultiplier, lvl - 1);
             }
             scored.add(Map.entry(ench, val));
@@ -2571,9 +2586,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     private static double estimateGearBaseMaterialValue(Material m) {
         String n = m.name();
+        if (n.equals("MACE")) return 15000.0;
         if (n.startsWith("NETHERITE_")) return 3500.0;
         if (n.startsWith("DIAMOND_")) return 600.0;
-        if (n.startsWith("IRON_")) return 120.0;
+        if (n.startsWith("IRON_") || n.startsWith("COPPER_")) return 120.0;
         if (n.startsWith("GOLDEN_")) return 150.0;
         if (m == Material.ELYTRA) return 8000.0;
         if (m == Material.TRIDENT) return 3500.0;
