@@ -1651,6 +1651,23 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
         p.sendMessage(color("&8[&6Flea Market&8] &aBought &e" + String.format(Locale.US, "%,d", targetQty)
             + "x " + friendlyItemName(template) + " &afor &e" + formatMoney(totalCharge) + "&a!"));
+
+        // Stay in the Buy Quantity Picker if this price pool still has stock left so players can click 64 again!
+        if (maxStack > 1) {
+            List<Long> remainingPoolIds = new ArrayList<>();
+            int remainingStock = 0;
+            for (Long id : poolIds) {
+                Listing rem = listings.get(id);
+                if (rem != null && rem.item.getAmount() > 0 && !rem.seller.equals(p.getUniqueId())) {
+                    remainingPoolIds.add(id);
+                    remainingStock += rem.item.getAmount();
+                }
+            }
+            if (!remainingPoolIds.isEmpty() && remainingStock > 0) {
+                openBuyPickerGui(p, remainingPoolIds, st);
+                return;
+            }
+        }
         openMarketGui(p, st);
     }
 
