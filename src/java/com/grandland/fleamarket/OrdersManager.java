@@ -17,6 +17,8 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -34,9 +36,11 @@ import org.bukkit.inventory.meta.CrossbowMeta;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.EventExecutor;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -111,6 +115,15 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     private final Map<UUID, PendingChatInput> pendingChat = new ConcurrentHashMap<>();
     // Short bypass when player clicks "Sell to /vendor Anyway"
     private final Map<UUID, Long> sellBypassUntil = new ConcurrentHashMap<>();
+    // Anti-spam guard when EconomyShopGUI fires multiple PreTransactionEvents in one click
+    private final Map<UUID, Long> lastVendorInterceptMs = new ConcurrentHashMap<>();
+
+    // EconomyShopGUI PreTransactionEvent reflection handles (direct /vendor GUI sells)
+    private Method esguiPreTxGetPlayer;
+    private Method esguiPreTxGetShopItem;
+    private Method esguiPreTxGetType;
+    private Method esguiShopItemGetItem;
+    private boolean esguiPreTxHooked = false;
 
     public OrdersManager(GrandLandFleaMarketPlugin plugin) {
         this.plugin = plugin;
@@ -127,11 +140,187 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             saveOrders();
         }
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
+        hookEconomyShopGuiPreTransaction();
 
         // Check expired orders every 60 seconds
         Bukkit.getScheduler().runTaskTimer(plugin, this::sweepExpiredOrders, 200L, 1200L);
         plugin.getLogger().info("[Orders] Buy Orders enabled (" + orders.size()
-            + " active order(s), default markup=+" + formatPlain(defaultMarkupPercent) + "% above /vendor sell).");
+            + " active order(s), default markup=+" + formatPlain(defaultMarkupPercent) + "% above /vendor sell"
+            + ", vendorHook=" + esguiPreTxHooked + ").");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void hookEconomyShopGuiPreTransaction() {
+        if (Bukkit.getPluginManager().getPlugin("EconomyShopGUI") == null
+            && Bukkit.getPluginManager().getPlugin("EconomyShopGUI-Premium") == null) {
+            esguiPreTxHooked = false;
+            return;
+        }
+        try {
+            Class<? extends Event> preTxClass = (Class<? extends Event>) Class.forName(
+                "me.gypopo.economyshopgui.api.events.PreTransactionEvent");
+            Class<?> shopItemClass = Class.forName("me.gypopo.economyshopgui.objects.ShopItem");
+
+            this.esguiPreTxGetPlayer = preTxClass.getMethod("getPlayer");
+            this.esguiPreTxGetShopItem = preTxClass.getMethod("getShopItem");
+            this.esguiPreTxGetType = preTxClass.getMethod("getTransactionType");
+
+            Method itemGetter = null;
+            for (String candidate : Arrays.asList("getItemToGive", "getShopItem", "getItemStack")) {
+                try {
+                    Method m = shopItemClass.getMethod(candidate);
+                    if (ItemStack.class.isAssignableFrom(m.getReturnType())) {
+                        itemGetter = m;
+                        break;
+                    }
+                } catch (NoSuchMethodException ignored) {}
+            }
+            this.esguiShopItemGetItem = itemGetter;
+
+            EventExecutor executor = (listener, rawEvent) -> handleVendorPreTransaction(rawEvent);
+            plugin.getServer().getPluginManager().registerEvent(
+                preTxClass,
+                this,
+                EventPriority.LOW,
+                executor,
+                plugin,
+                true
+            );
+            this.esguiPreTxHooked = (itemGetter != null);
+        } catch (Throwable t) {
+            this.esguiPreTxHooked = false;
+            plugin.getLogger().warning("[Orders] Could not hook EconomyShopGUI PreTransactionEvent: " + t.getMessage());
+        }
+    }
+
+    private void handleVendorPreTransaction(Event rawEvent) {
+        if (!enabled || !(rawEvent instanceof Cancellable cancellable) || cancellable.isCancelled()) return;
+        if (esguiPreTxGetPlayer == null || esguiPreTxGetShopItem == null
+            || esguiPreTxGetType == null || esguiShopItemGetItem == null) return;
+        try {
+            Object typeObj = esguiPreTxGetType.invoke(rawEvent);
+            if (typeObj == null) return;
+            String typeName = String.valueOf(typeObj).toUpperCase(Locale.ROOT);
+            // Intercept direct /vendor GUI sells (SELL_SCREEN, QUICK_SELL, SELL_ALL_SCREEN, etc.)
+            // Skip buys and sources already handled elsewhere (/sellgui, /sellhand, /sellall, Auto-Sell Chests).
+            if (!typeName.contains("SELL") || typeName.contains("BUY")
+                || typeName.contains("GUI") || typeName.contains("COMMAND") || typeName.contains("CHEST")) {
+                return;
+            }
+
+            Object playerObj = esguiPreTxGetPlayer.invoke(rawEvent);
+            if (!(playerObj instanceof Player p)) return;
+            long now = System.currentTimeMillis();
+            if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > now) return;
+            if (now - lastVendorInterceptMs.getOrDefault(p.getUniqueId(), 0L) < 500L) return;
+
+            Object shopItemObj = esguiPreTxGetShopItem.invoke(rawEvent);
+            if (shopItemObj == null) return;
+            Object stackObj = esguiShopItemGetItem.invoke(shopItemObj);
+            if (!(stackObj instanceof ItemStack shopTemplate) || shopTemplate.getType() == Material.AIR) return;
+
+            Material mat = shopTemplate.getType();
+            double shopSell = plugin.getShopSellUnitPublic(p, shopTemplate);
+            if (shopSell <= 0.0) return;
+
+            // 1. Check active Buy Orders first
+            List<BuyOrder> candidates = new ArrayList<>();
+            Map<Long, Integer> remByOrder = new HashMap<>();
+            for (BuyOrder o : orders.values()) {
+                if (!o.ownerUuid.equals(p.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, shopTemplate)) {
+                    candidates.add(o);
+                    remByOrder.put(o.id, o.getRemaining());
+                }
+            }
+            if (!candidates.isEmpty()) {
+                candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+                double taxMult = 1.0 - (sellerTaxPercent / 100.0);
+                int takeQty = 0;
+                double ordersNet = 0.0;
+                for (int s = 0; s < 36; s++) {
+                    ItemStack it = p.getInventory().getItem(s);
+                    if (it == null || it.getType() != mat) continue;
+                    int avail = it.getAmount();
+                    for (BuyOrder o : candidates) {
+                        if (avail <= 0) break;
+                        int rem = remByOrder.getOrDefault(o.id, 0);
+                        if (rem <= 0) continue;
+                        double netUnit = round2(o.unitPrice * taxMult);
+                        if (netUnit <= shopSell + 0.005) continue;
+                        if (!matchesOrderTemplate(o, it)) continue;
+                        int take = Math.min(avail, rem);
+                        avail -= take;
+                        remByOrder.put(o.id, rem - take);
+                        takeQty += take;
+                        ordersNet += take * netUnit;
+                    }
+                }
+                if (takeQty > 0) {
+                    cancellable.setCancelled(true);
+                    lastVendorInterceptMs.put(p.getUniqueId(), now);
+                    double vendorTotal = round2(takeQty * shopSell);
+                    double finalOrdersNet = round2(ordersNet);
+                    double extra = round2(finalOrdersNet - vendorTotal);
+                    int finalTakeQty = takeQty;
+                    String label = prettyItem(shopTemplate);
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        if (!p.isOnline()) return;
+                        playArm(p);
+                        p.sendMessage(color("&8[&aOrders&8] &eStopped /vendor sell — Buy Orders pay &a+"
+                            + plugin.fmtMoneyPublic(extra) + " &emore for &f" + finalTakeQty + "× " + label + "&e!"));
+                        Map<String, Integer> breakdown = new LinkedHashMap<>();
+                        breakdown.put(label, finalTakeQty);
+                        openSellInterceptGui(p, breakdown, Collections.singleton(mat),
+                            finalTakeQty, vendorTotal, finalOrdersNet, "vendor");
+                    });
+                    return;
+                }
+            }
+
+            // 2. Check rolling 7d hot /flea demand
+            DemandTracker dt = plugin.getDemandTrackerPublic();
+            if (dt == null || !dt.isEnabled() || dt.isTipsMuted(p.getUniqueId()) || !plugin.canListOnFleaPublic(p)) return;
+
+            int qty = 0;
+            ItemStack sample = null;
+            for (int s = 0; s < 36; s++) {
+                ItemStack it = p.getInventory().getItem(s);
+                if (it == null || it.getType() != mat) continue;
+                if (!dt.isPlainDemandItem(it)) continue;
+                if (sample == null) sample = it.clone();
+                qty += it.getAmount();
+            }
+            if (qty <= 0 || sample == null) return;
+
+            sample.setAmount(qty);
+            double shopBuy = plugin.getShopBuyUnitPublic(p, sample);
+            DemandTracker.Recommendation rec = dt.evaluateForFlea(
+                p, sample, shopSell, shopBuy, plugin.getSaleTaxPercentPublic(), plugin.isFoundInRaidPublic(sample));
+            if (rec == null) return;
+
+            cancellable.setCancelled(true);
+            lastVendorInterceptMs.put(p.getUniqueId(), now);
+            double vendorTotal = round2(qty * shopSell);
+            double fleaNet = round2(qty * rec.estNetUnitPrice);
+            double extra = round2(rec.extraProfitTotal);
+            int finalQty = qty;
+            int demandEvents = rec.summary.totalEvents;
+            int windowDays = dt.getWindowDays();
+            String label = prettyItem(sample);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!p.isOnline()) return;
+                playArm(p);
+                p.sendMessage(color("&8[&6Flea Market&8] &eStopped /vendor sell — high " + windowDays
+                    + "d demand! Est. &a+" + plugin.fmtMoneyPublic(extra)
+                    + " &emore on /flea for &f" + finalQty + "× " + label + "&e!"));
+                Map<String, Integer> breakdown = new LinkedHashMap<>();
+                breakdown.put(label, finalQty);
+                openFleaDemandInterceptGui(p, breakdown, Collections.singleton(mat),
+                    finalQty, vendorTotal, fleaNet, demandEvents, windowDays, "vendor", true);
+            });
+        } catch (Throwable t) {
+            plugin.getLogger().warning("[Orders] Error in /vendor PreTransactionEvent hook: " + t.getMessage());
+        }
     }
 
     public void disable() {
@@ -1859,14 +2048,18 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (!enabled) return;
         String raw = event.getMessage().trim().toLowerCase(Locale.ROOT);
         boolean isSellHand = raw.equals("/sellhand") || raw.startsWith("/sellhand ")
-            || raw.equals("/esgui:sellhand") || raw.startsWith("/esgui:sellhand ");
+            || raw.equals("/esgui:sellhand") || raw.startsWith("/esgui:sellhand ")
+            || raw.equals("/sellhandall") || raw.startsWith("/sellhandall ")
+            || raw.equals("/esgui:sellhandall") || raw.startsWith("/esgui:sellhandall ");
         boolean isSellAll = raw.equals("/sellall") || raw.startsWith("/sellall ")
             || raw.equals("/esgui:sellall") || raw.startsWith("/esgui:sellall ");
         if (!isSellHand && !isSellAll) return;
 
         Player p = event.getPlayer();
         if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
-        String sourceCmd = isSellAll ? "sellall" : "sellhand";
+        boolean isSellHandAll = raw.equals("/sellhandall") || raw.startsWith("/sellhandall ")
+            || raw.equals("/esgui:sellhandall") || raw.startsWith("/esgui:sellhandall ");
+        String sourceCmd = isSellAll ? "sellall" : (isSellHandAll ? "sellhandall" : "sellhand");
 
         if (isSellAll) {
             handleSellAllIntercept(event, p, sourceCmd);
@@ -2038,9 +2231,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
     private void openSellInterceptGui(Player p, Map<String, Integer> breakdown, Set<Material> targetMats,
                                       int totalQty, double vendorTotal, double ordersNet, String sourceCmd) {
-        boolean fromSellGui = "sellgui".equals(sourceCmd);
+        boolean scanWholeInv = "sellgui".equals(sourceCmd) || "sellall".equals(sourceCmd)
+            || "vendor".equals(sourceCmd) || "sellhandall".equals(sourceCmd);
         double extra = round2(ordersNet - vendorTotal);
-        SellInterceptHolder h = new SellInterceptHolder(targetMats, fromSellGui, sourceCmd);
+        SellInterceptHolder h = new SellInterceptHolder(targetMats, scanWholeInv, sourceCmd);
         Inventory inv = Bukkit.createInventory(h, 27, color("&8Better Price on /orders!"));
         h.inv = inv;
 
