@@ -1,0 +1,2095 @@
+package com.grandland.fleamarket;
+
+import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Registry;
+import org.bukkit.Sound;
+import org.bukkit.block.ShulkerBox;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+
+import java.io.File;
+import java.io.IOException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Integrated Buy Orders subsystem (/orders, /order, /orderadmin) for GrandLandFleaMarket.
+ * Defaults new buy orders to +10% above live /vendor sell price (via EconomyShopGUIHook)
+ * and supports one-click upward adjustments (+5%, +10%, +25%, Outbid Best) and instant-sell.
+ */
+public final class OrdersManager implements Listener, CommandExecutor, TabCompleter {
+
+    private static final int PAGE_SIZE = 45;
+    private static final int DELIVER_SLOTS = 36;
+    private static final int[] DURATION_DAYS_OPTIONS = {1, 3, 7, 14, 30};
+
+    private static final List<Material> FEATURED_MATERIALS = Arrays.asList(
+        Material.DIAMOND, Material.NETHERITE_INGOT, Material.NETHERITE_SCRAP, Material.EMERALD,
+        Material.GOLD_INGOT, Material.IRON_INGOT, Material.ANCIENT_DEBRIS, Material.OBSIDIAN,
+        Material.ENDER_PEARL, Material.BLAZE_ROD, Material.SHULKER_SHELL, Material.ELYTRA,
+        Material.TOTEM_OF_UNDYING, Material.NETHER_STAR, Material.GOLDEN_CARROT, Material.EXPERIENCE_BOTTLE,
+        Material.SLIME_BALL, Material.GUNPOWDER, Material.BONE, Material.STRING,
+        Material.OAK_LOG, Material.SPRUCE_LOG, Material.COBBLESTONE, Material.STONE,
+        Material.SAND, Material.GLASS, Material.WHEAT, Material.SUGAR_CANE,
+        Material.LEATHER, Material.PUMPKIN, Material.GLOWSTONE_DUST, Material.REDSTONE
+    );
+
+    private static final Set<String> BLACKLISTED_MATERIALS = Set.of(
+        "BEDROCK", "BARRIER", "COMMAND_BLOCK", "CHAIN_COMMAND_BLOCK", "REPEATING_COMMAND_BLOCK",
+        "COMMAND_BLOCK_MINECART", "STRUCTURE_BLOCK", "STRUCTURE_VOID", "JIGSAW", "LIGHT",
+        "DEBUG_STICK", "KNOWLEDGE_BOOK", "END_PORTAL_FRAME", "TRIAL_SPAWNER", "VAULT",
+        "REINFORCED_DEEPSLATE", "BUDDING_AMETHYST", "PETRIFIED_OAK_SLAB", "TEST_BLOCK", "TEST_INSTANCE_BLOCK"
+    );
+
+    private final GrandLandFleaMarketPlugin plugin;
+    private final NamespacedKey orderUiKey;
+    private File ordersFile;
+
+    // Config
+    private boolean enabled = true;
+    private double defaultMarkupPercent = 10.0;
+    private double minPrice = 0.01;
+    private double maxPrice = 100000000.0;
+    private int maxAmount = 100000;
+    private int maxOpenOrders = 50;
+    private int defaultDurationDays = 30;
+    private double sellerTaxPercent = 0.0;
+    private boolean broadcastNewOrders = true;
+    private int broadcastCooldownSeconds = 30;
+    private boolean unpackShulkerBoxes = true;
+
+    // Runtime data
+    private long nextOrderId = 1L;
+    private final Map<Long, BuyOrder> orders = new LinkedHashMap<>();
+    private final Map<UUID, List<String>> offlineNotices = new HashMap<>();
+    private final Map<UUID, List<ItemStack>> orphanPickup = new HashMap<>();
+    private final Map<UUID, Long> lastBroadcastMs = new ConcurrentHashMap<>();
+
+    // Pending chat inputs
+    private final Map<UUID, PendingChatInput> pendingChat = new ConcurrentHashMap<>();
+
+    public OrdersManager(GrandLandFleaMarketPlugin plugin) {
+        this.plugin = plugin;
+        this.orderUiKey = new NamespacedKey(plugin, "order_ui_slot");
+    }
+
+    public void enable() {
+        this.ordersFile = new File(plugin.getDataFolder(), "orders.yml");
+        reload();
+        if (ordersFile.exists()) {
+            loadOrders();
+        } else {
+            migrateFromDonutOrdersIfNeeded();
+            saveOrders();
+        }
+        plugin.getServer().getPluginManager().registerEvents(this, plugin);
+
+        // Check expired orders every 60 seconds
+        Bukkit.getScheduler().runTaskTimer(plugin, this::sweepExpiredOrders, 200L, 1200L);
+        plugin.getLogger().info("[Orders] Buy Orders enabled (" + orders.size()
+            + " active order(s), default markup=+" + formatPlain(defaultMarkupPercent) + "% above /vendor sell).");
+    }
+
+    public void disable() {
+        // Safely return any items left inside open Deliver GUIs
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            Inventory top = p.getOpenInventory().getTopInventory();
+            if (top.getHolder() instanceof OrderDeliverHolder dh && !dh.consumed) {
+                dh.consumed = true;
+                for (int i = 0; i < DELIVER_SLOTS; i++) {
+                    ItemStack it = top.getItem(i);
+                    if (it != null && it.getType() != Material.AIR && !isOrderUi(it)) {
+                        plugin.returnItemSafelyPublic(p, it);
+                        top.setItem(i, null);
+                    }
+                }
+            }
+        }
+        pendingChat.clear();
+        saveOrders();
+    }
+
+    public void reload() {
+        this.enabled = plugin.getConfig().getBoolean("orders.enabled", true);
+        this.defaultMarkupPercent = Math.max(0.0, Math.min(200.0, plugin.getConfig().getDouble("orders.default-markup-percent", 10.0)));
+        this.minPrice = Math.max(0.01, plugin.getConfig().getDouble("orders.min-price", 0.01));
+        this.maxPrice = Math.max(minPrice, plugin.getConfig().getDouble("orders.max-price", 100000000.0));
+        this.maxAmount = Math.max(1, plugin.getConfig().getInt("orders.max-amount", 100000));
+        this.maxOpenOrders = Math.max(1, plugin.getConfig().getInt("orders.max-open-orders", 50));
+        this.defaultDurationDays = Math.max(1, Math.min(30, plugin.getConfig().getInt("orders.default-duration-days", 30)));
+        this.sellerTaxPercent = Math.max(0.0, Math.min(50.0, plugin.getConfig().getDouble("orders.seller-tax-percent", 0.0)));
+        this.broadcastNewOrders = plugin.getConfig().getBoolean("orders.broadcast-new-orders", true);
+        this.broadcastCooldownSeconds = Math.max(0, plugin.getConfig().getInt("orders.broadcast-cooldown-seconds", 30));
+        this.unpackShulkerBoxes = plugin.getConfig().getBoolean("orders.unpack-shulker-boxes", true);
+    }
+
+    // -------------------- Auto-Migration from DonutOrders --------------------
+
+    private void migrateFromDonutOrdersIfNeeded() {
+        File dbFile = new File(plugin.getDataFolder().getParentFile(), "DonutOrders" + File.separator + "donutorders.db");
+        if (!dbFile.exists()) {
+            plugin.getLogger().info("[Orders] No DonutOrders database found; starting with an empty order book.");
+            return;
+        }
+        String url = "jdbc:sqlite:" + dbFile.getAbsolutePath();
+        int migrated = 0;
+        double totalEscrow = 0.0;
+        try (Connection conn = DriverManager.getConnection(url);
+             PreparedStatement ps = conn.prepareStatement(
+                 "SELECT order_id, owner_uuid, owner_name, item_key, material, match_mode, amount, delivered, collected, price, escrow, created_at, expires_at "
+                     + "FROM donut_orders WHERE UPPER(status) = 'ACTIVE'")) {
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String legacyId = rs.getString("order_id");
+                    String ownerUuidStr = rs.getString("owner_uuid");
+                    String ownerName = rs.getString("owner_name");
+                    String itemKey = rs.getString("item_key");
+                    String matStr = rs.getString("material");
+                    String matchMode = rs.getString("match_mode");
+                    int amount = rs.getInt("amount");
+                    int delivered = rs.getInt("delivered");
+                    int collected = rs.getInt("collected");
+                    double price = round2(rs.getDouble("price"));
+                    double escrow = round2(rs.getDouble("escrow"));
+                    long createdAt = rs.getLong("created_at");
+                    long expiresAt = rs.getLong("expires_at");
+
+                    Material mat = Material.matchMaterial(matStr);
+                    if (mat == null || mat == Material.AIR) {
+                        plugin.getLogger().warning("[Orders] Skipping unmapped DonutOrders material: " + matStr);
+                        continue;
+                    }
+                    ItemStack template = new ItemStack(mat, 1);
+                    boolean exact = false;
+                    if ("BOOK".equalsIgnoreCase(matchMode) && itemKey != null && itemKey.startsWith("ENCHANTED_BOOK:")) {
+                        ItemStack book = buildEnchantedBookFromKey(itemKey);
+                        if (book != null) {
+                            template = book;
+                            exact = true;
+                        }
+                    } else if ("EXACT".equalsIgnoreCase(matchMode)) {
+                        exact = true;
+                    }
+
+                    BuyOrder o = new BuyOrder();
+                    o.id = nextOrderId++;
+                    o.legacyId = legacyId != null ? legacyId : "";
+                    o.ownerUuid = UUID.fromString(ownerUuidStr);
+                    o.ownerName = ownerName != null ? ownerName : "Player";
+                    o.materialName = mat.name();
+                    o.exactMatch = exact;
+                    o.template = template;
+                    o.amount = Math.max(1, amount);
+                    o.delivered = Math.max(0, delivered);
+                    o.collected = Math.max(0, collected);
+                    o.unitPrice = Math.max(minPrice, price);
+                    o.escrow = Math.max(0.0, escrow);
+                    o.createdAt = createdAt > 0 ? createdAt : System.currentTimeMillis();
+                    o.expiresAt = expiresAt > System.currentTimeMillis()
+                        ? expiresAt
+                        : System.currentTimeMillis() + (defaultDurationDays * 86_400_000L);
+                    orders.put(o.id, o);
+                    migrated++;
+                    totalEscrow += o.escrow;
+                }
+            }
+            plugin.getLogger().info("[Orders] Migrated " + migrated + " active buy order(s) ("
+                + plugin.fmtMoneyPublic(totalEscrow) + " total escrow) from DonutOrders.");
+        } catch (Throwable t) {
+            plugin.getLogger().warning("[Orders] DonutOrders migration skipped/failed: " + t.getMessage());
+        }
+    }
+
+    private ItemStack buildEnchantedBookFromKey(String itemKey) {
+        try {
+            // Format: ENCHANTED_BOOK:minecraft:mending:1
+            String[] parts = itemKey.split(":");
+            if (parts.length < 4) return null;
+            NamespacedKey key = new NamespacedKey(parts[1], parts[2]);
+            int lvl = Integer.parseInt(parts[3]);
+            Enchantment ench = Registry.ENCHANTMENT.get(key);
+            if (ench == null) return null;
+            ItemStack book = new ItemStack(Material.ENCHANTED_BOOK, 1);
+            EnchantmentStorageMeta meta = (EnchantmentStorageMeta) book.getItemMeta();
+            if (meta != null) {
+                meta.addStoredEnchant(ench, lvl, true);
+                book.setItemMeta(meta);
+            }
+            return book;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    // -------------------- Persistence (orders.yml) --------------------
+
+    private synchronized void loadOrders() {
+        orders.clear();
+        offlineNotices.clear();
+        orphanPickup.clear();
+        YamlConfiguration yml = YamlConfiguration.loadConfiguration(ordersFile);
+        this.nextOrderId = Math.max(1L, yml.getLong("next-id", 1L));
+
+        ConfigurationSection sec = yml.getConfigurationSection("orders");
+        if (sec != null) {
+            for (String k : sec.getKeys(false)) {
+                ConfigurationSection os = sec.getConfigurationSection(k);
+                if (os == null) continue;
+                try {
+                    BuyOrder o = new BuyOrder();
+                    o.id = Long.parseLong(k);
+                    o.legacyId = os.getString("legacy-id", "");
+                    o.ownerUuid = UUID.fromString(os.getString("owner-uuid"));
+                    o.ownerName = os.getString("owner-name", "Player");
+                    o.materialName = os.getString("material", "STONE");
+                    o.exactMatch = os.getBoolean("exact-match", false);
+                    ItemStack tpl = os.getItemStack("item");
+                    if (tpl == null || tpl.getType() == Material.AIR) {
+                        Material mat = Material.matchMaterial(o.materialName);
+                        if (mat == null || mat == Material.AIR) continue;
+                        tpl = new ItemStack(mat, 1);
+                    }
+                    tpl.setAmount(1);
+                    o.template = tpl;
+                    o.materialName = tpl.getType().name();
+                    o.amount = Math.max(1, os.getInt("amount", 1));
+                    o.delivered = Math.max(0, os.getInt("delivered", 0));
+                    o.collected = Math.max(0, os.getInt("collected", 0));
+                    o.unitPrice = Math.max(minPrice, round2(os.getDouble("price", minPrice)));
+                    o.escrow = Math.max(0.0, round2(os.getDouble("escrow", 0.0)));
+                    o.createdAt = os.getLong("created-at", System.currentTimeMillis());
+                    o.expiresAt = os.getLong("expires-at", System.currentTimeMillis() + defaultDurationDays * 86_400_000L);
+                    List<?> rawItems = os.getList("pending-items");
+                    if (rawItems != null) {
+                        for (Object obj : rawItems) {
+                            if (obj instanceof ItemStack is && is.getType() != Material.AIR) {
+                                o.pendingItems.add(is);
+                            }
+                        }
+                    }
+                    orders.put(o.id, o);
+                    if (o.id >= nextOrderId) nextOrderId = o.id + 1;
+                } catch (Exception ex) {
+                    plugin.getLogger().warning("[Orders] Failed to load order #" + k + ": " + ex.getMessage());
+                }
+            }
+        }
+
+        ConfigurationSection ns = yml.getConfigurationSection("offline-notices");
+        if (ns != null) {
+            for (String u : ns.getKeys(false)) {
+                try {
+                    UUID uuid = UUID.fromString(u);
+                    List<String> list = ns.getStringList(u);
+                    if (!list.isEmpty()) offlineNotices.put(uuid, new ArrayList<>(list));
+                } catch (Exception ignored) {}
+            }
+        }
+
+        ConfigurationSection ps = yml.getConfigurationSection("orphan-pickup");
+        if (ps != null) {
+            for (String u : ps.getKeys(false)) {
+                try {
+                    UUID uuid = UUID.fromString(u);
+                    List<?> raw = ps.getList(u);
+                    if (raw != null) {
+                        List<ItemStack> items = new ArrayList<>();
+                        for (Object obj : raw) {
+                            if (obj instanceof ItemStack is && is.getType() != Material.AIR) {
+                                items.add(is);
+                            }
+                        }
+                        if (!items.isEmpty()) orphanPickup.put(uuid, items);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private synchronized void saveOrders() {
+        YamlConfiguration yml = new YamlConfiguration();
+        yml.set("next-id", nextOrderId);
+        for (BuyOrder o : orders.values()) {
+            String path = "orders." + o.id;
+            yml.set(path + ".legacy-id", o.legacyId != null ? o.legacyId : "");
+            yml.set(path + ".owner-uuid", o.ownerUuid.toString());
+            yml.set(path + ".owner-name", o.ownerName);
+            yml.set(path + ".material", o.materialName);
+            yml.set(path + ".exact-match", o.exactMatch);
+            yml.set(path + ".item", o.template);
+            yml.set(path + ".amount", o.amount);
+            yml.set(path + ".delivered", o.delivered);
+            yml.set(path + ".collected", o.collected);
+            yml.set(path + ".price", round2(o.unitPrice));
+            yml.set(path + ".escrow", round2(o.escrow));
+            yml.set(path + ".created-at", o.createdAt);
+            yml.set(path + ".expires-at", o.expiresAt);
+            yml.set(path + ".status", "ACTIVE");
+            yml.set(path + ".pending-items", o.pendingItems);
+        }
+        for (Map.Entry<UUID, List<String>> e : offlineNotices.entrySet()) {
+            if (!e.getValue().isEmpty()) {
+                yml.set("offline-notices." + e.getKey(), e.getValue());
+            }
+        }
+        for (Map.Entry<UUID, List<ItemStack>> e : orphanPickup.entrySet()) {
+            if (!e.getValue().isEmpty()) {
+                yml.set("orphan-pickup." + e.getKey(), e.getValue());
+            }
+        }
+        try {
+            if (!plugin.getDataFolder().exists()) plugin.getDataFolder().mkdirs();
+            yml.save(ordersFile);
+        } catch (IOException e) {
+            plugin.getLogger().severe("[Orders] Failed to save orders.yml: " + e.getMessage());
+        }
+    }
+
+    // -------------------- Auto-Pricing Engine (+10% above /vendor Sell) --------------------
+
+    private SuggestedPrice computeSuggestedBuyPrice(Player p, ItemStack template) {
+        double shopSell = plugin.getShopSellUnitPublic(p, template);
+        if (shopSell > 0.0) {
+            double markup = shopSell * (1.0 + defaultMarkupPercent / 100.0);
+            double price = round2(Math.max(shopSell + 0.01, markup));
+            return new SuggestedPrice(
+                clampPrice(price),
+                "/vendor Sell +" + formatPlain(defaultMarkupPercent) + "%",
+                shopSell
+            );
+        }
+        double fleaFloor = plugin.findLowestFleaUnitPricePublic(template);
+        if (fleaFloor > 0.0) {
+            return new SuggestedPrice(clampPrice(round2(fleaFloor)), "Flea Floor", -1.0);
+        }
+        double bestOpen = getBestOpenOrderPrice(template, null);
+        if (bestOpen > 0.0) {
+            return new SuggestedPrice(clampPrice(round2(bestOpen * 1.01)), "Outbid Best (+1%)", -1.0);
+        }
+        return new SuggestedPrice(clampPrice(10.0), "Default", -1.0);
+    }
+
+    private double getBestOpenOrderPrice(ItemStack template, Long excludeOrderId) {
+        double best = -1.0;
+        for (BuyOrder o : orders.values()) {
+            if (excludeOrderId != null && o.id == excludeOrderId) continue;
+            if (o.getRemaining() <= 0) continue;
+            if (matchesOrderTemplate(o, template)) {
+                if (o.unitPrice > best) best = o.unitPrice;
+            }
+        }
+        return best;
+    }
+
+    private double clampPrice(double v) {
+        if (!Double.isFinite(v)) return minPrice;
+        return round2(Math.max(minPrice, Math.min(maxPrice, v)));
+    }
+
+    // -------------------- Item Matching --------------------
+
+    private boolean matchesOrderTemplate(BuyOrder order, ItemStack candidate) {
+        if (candidate == null || candidate.getType() == Material.AIR) return false;
+        if (candidate.getType() != order.template.getType()) return false;
+        if (order.exactMatch) {
+            ItemStack a = order.template.clone();
+            a.setAmount(1);
+            ItemStack b = candidate.clone();
+            b.setAmount(1);
+            return a.isSimilar(b);
+        }
+        // Plain material match: skip custom-lore / renamed / custom-data items except vanilla enchantments
+        if (candidate.hasItemMeta()) {
+            ItemMeta meta = candidate.getItemMeta();
+            if (meta != null) {
+                if (meta.hasDisplayName()) return false;
+                if (meta.hasCustomModelData()) return false;
+                if (!meta.getPersistentDataContainer().isEmpty()) return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isOrderAllowed(Material mat) {
+        if (mat == null || mat == Material.AIR || !mat.isItem()) return false;
+        String name = mat.name();
+        if (BLACKLISTED_MATERIALS.contains(name)) return false;
+        if (name.endsWith("_SPAWN_EGG")) return false;
+        return true;
+    }
+
+    // -------------------- Expiry & Join Notices --------------------
+
+    private void sweepExpiredOrders() {
+        long now = System.currentTimeMillis();
+        List<Long> toRemove = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (o.expiresAt <= now) {
+                toRemove.add(o.id);
+            }
+        }
+        if (toRemove.isEmpty()) return;
+        Economy econ = plugin.getEconomyPublic();
+        for (Long id : toRemove) {
+            BuyOrder o = orders.remove(id);
+            if (o == null) continue;
+            if (o.escrow > 0.005) {
+                econ.depositPlayer(Bukkit.getOfflinePlayer(o.ownerUuid), o.escrow);
+            }
+            if (!o.pendingItems.isEmpty()) {
+                orphanPickup.computeIfAbsent(o.ownerUuid, k -> new ArrayList<>()).addAll(o.pendingItems);
+            }
+            addNotice(o.ownerUuid, "&7Order #" + o.id + " (" + prettyItem(o.template)
+                + ") expired. Refunded &a" + plugin.fmtMoneyPublic(o.escrow) + "&7.");
+        }
+        saveOrders();
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        Player p = event.getPlayer();
+        UUID u = p.getUniqueId();
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!p.isOnline()) return;
+            List<String> notes = offlineNotices.remove(u);
+            if (notes != null && !notes.isEmpty()) {
+                p.sendMessage(color("&8[&aOrders&8] &eUpdates while you were away:"));
+                for (String n : notes) {
+                    p.sendMessage(color("  &8• " + n));
+                }
+                saveOrders();
+            }
+            int waiting = countWaitingItems(u);
+            if (waiting > 0) {
+                p.sendMessage(color("&8[&aOrders&8] &aYou have &f" + waiting
+                    + " &aitem(s) ready to collect in &e/order&a!"));
+            }
+        }, 60L);
+    }
+
+    private int countWaitingItems(UUID owner) {
+        int total = 0;
+        for (BuyOrder o : orders.values()) {
+            if (o.ownerUuid.equals(owner)) {
+                for (ItemStack it : o.pendingItems) total += it.getAmount();
+            }
+        }
+        List<ItemStack> orphans = orphanPickup.get(owner);
+        if (orphans != null) {
+            for (ItemStack it : orphans) total += it.getAmount();
+        }
+        return total;
+    }
+
+    private void addNotice(UUID owner, String msg) {
+        Player online = Bukkit.getPlayer(owner);
+        if (online != null && online.isOnline()) {
+            online.sendMessage(color("&8[&aOrders&8] " + msg));
+            return;
+        }
+        List<String> list = offlineNotices.computeIfAbsent(owner, k -> new ArrayList<>());
+        if (list.size() < 20) list.add(msg);
+    }
+
+    // -------------------- Commands (/orders, /order, /orderadmin) --------------------
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        String name = cmd.getName().toLowerCase(Locale.ROOT);
+
+        if (name.equals("orderadmin")) {
+            if (!sender.hasPermission("grandlandfleamarket.admin")) {
+                sender.sendMessage(color("&cNo permission."));
+                return true;
+            }
+            if (args.length == 0) {
+                sender.sendMessage(color("&8[&aOrders&8] &e/orderadmin <reload|cancel <id>|list>"));
+                return true;
+            }
+            String sub = args[0].toLowerCase(Locale.ROOT);
+            if (sub.equals("reload")) {
+                plugin.reloadConfig();
+                reload();
+                sender.sendMessage(color("&8[&aOrders&8] &aReloaded config (default markup=+"
+                    + formatPlain(defaultMarkupPercent) + "%)."));
+                return true;
+            }
+            if (sub.equals("list")) {
+                sender.sendMessage(color("&8[&aOrders&8] &f" + orders.size() + " active order(s):"));
+                for (BuyOrder o : orders.values()) {
+                    sender.sendMessage(color("  &7#" + o.id + " &f" + o.ownerName + " &7wants &e"
+                        + o.getRemaining() + "x " + prettyItem(o.template) + " &7@ &a"
+                        + plugin.fmtMoneyPublic(o.unitPrice) + " &8(escrow " + plugin.fmtMoneyPublic(o.escrow) + ")"));
+                }
+                return true;
+            }
+            if (sub.equals("cancel") && args.length >= 2) {
+                try {
+                    long id = Long.parseLong(args[1].replace("#", ""));
+                    BuyOrder o = orders.remove(id);
+                    if (o == null) {
+                        sender.sendMessage(color("&cNo active order #" + id + "."));
+                        return true;
+                    }
+                    if (o.escrow > 0.005) {
+                        plugin.getEconomyPublic().depositPlayer(Bukkit.getOfflinePlayer(o.ownerUuid), o.escrow);
+                    }
+                    if (!o.pendingItems.isEmpty()) {
+                        orphanPickup.computeIfAbsent(o.ownerUuid, k -> new ArrayList<>()).addAll(o.pendingItems);
+                    }
+                    saveOrders();
+                    addNotice(o.ownerUuid, "&eAn admin cancelled order #" + o.id + " (" + prettyItem(o.template)
+                        + "). Refunded &a" + plugin.fmtMoneyPublic(o.escrow) + "&e.");
+                    sender.sendMessage(color("&aCancelled order #" + id + " and refunded "
+                        + plugin.fmtMoneyPublic(o.escrow) + " to " + o.ownerName + "."));
+                } catch (NumberFormatException e) {
+                    sender.sendMessage(color("&cInvalid order ID."));
+                }
+                return true;
+            }
+            sender.sendMessage(color("&cUsage: /orderadmin <reload|cancel <id>|list>"));
+            return true;
+        }
+
+        if (!(sender instanceof Player p)) {
+            sender.sendMessage("Players only.");
+            return true;
+        }
+        if (!enabled) {
+            p.sendMessage(color("&cBuy Orders are currently disabled."));
+            return true;
+        }
+        if (!p.hasPermission("grandlandfleamarket.orders")
+            && !p.hasPermission("grandlandfleamarket.use")
+            && !p.hasPermission("grandlandfleamarket.admin")) {
+            p.sendMessage(color("&cYou need Citizen rank or higher to use Buy Orders."));
+            return true;
+        }
+
+        if (name.equals("orders")) {
+            if (args.length == 0) {
+                openBoardGui(p, new BoardState());
+                return true;
+            }
+            String sub = args[0].toLowerCase(Locale.ROOT);
+            if (sub.equals("sell")) {
+                boolean sellAll = args.length >= 2 && args[1].equalsIgnoreCase("all");
+                openSellConfirmGui(p, sellAll);
+                return true;
+            }
+            if (sub.equals("search") && args.length >= 2) {
+                BoardState st = new BoardState();
+                st.search = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+                openBoardGui(p, st);
+                return true;
+            }
+            if (sub.equals("deliverable")) {
+                BoardState st = new BoardState();
+                st.deliverableOnly = true;
+                openBoardGui(p, st);
+                return true;
+            }
+            if (sub.equals("view") && args.length >= 2) {
+                BoardState st = new BoardState();
+                st.ownerFilter = args[1];
+                openBoardGui(p, st);
+                return true;
+            }
+            if (sub.equals("price")) {
+                ItemStack held = p.getInventory().getItemInMainHand();
+                if (held == null || held.getType() == Material.AIR) {
+                    p.sendMessage(color("&cHold an item to check its suggested buy-order price."));
+                    return true;
+                }
+                SuggestedPrice sug = computeSuggestedBuyPrice(p, held);
+                double best = getBestOpenOrderPrice(held, null);
+                p.sendMessage(color("&8[&aOrders&8] &f" + prettyItem(held) + ":"));
+                if (sug.shopSellUnit > 0) {
+                    p.sendMessage(color("  &7/vendor Sell: &f" + plugin.fmtMoneyPublic(sug.shopSellUnit) + "/ea"));
+                }
+                p.sendMessage(color("  &7Suggested Buy Order: &a" + plugin.fmtMoneyPublic(sug.price)
+                    + "/ea &8(" + sug.source + ")"));
+                if (best > 0) {
+                    p.sendMessage(color("  &7Best Open Order: &6" + plugin.fmtMoneyPublic(best) + "/ea"));
+                }
+                return true;
+            }
+            if (sub.equals("help")) {
+                p.sendMessage(color("&8[&aOrders&8] &fCommands:"));
+                p.sendMessage(color("  &e/orders &7— Browse open buy orders & deliver"));
+                p.sendMessage(color("  &e/orders sell [all] &7— Instant-sell to best open orders"));
+                p.sendMessage(color("  &e/orders price &7— Check suggested +10% price for held item"));
+                p.sendMessage(color("  &e/order &7— Manage your orders & collect items"));
+                p.sendMessage(color("  &e/order new &7— Create a buy order (auto-priced at /vendor sell +10%)"));
+                return true;
+            }
+            // Treat unknown arg as search query
+            BoardState st = new BoardState();
+            st.search = String.join(" ", args);
+            openBoardGui(p, st);
+            return true;
+        }
+
+        // /order
+        if (args.length == 0 || args[0].equalsIgnoreCase("my") || args[0].equalsIgnoreCase("mine")) {
+            openMyOrdersGui(p, 0);
+            return true;
+        }
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("new") || sub.equals("create")) {
+            if (sub.equals("new") && args.length == 1) {
+                openCatalogGui(p, 0, "");
+                return true;
+            }
+            if (args.length >= 3) {
+                // /order create <item|hand> <amount> [price]
+                ItemStack template;
+                boolean exact = false;
+                if (args[1].equalsIgnoreCase("hand")) {
+                    ItemStack held = p.getInventory().getItemInMainHand();
+                    if (held == null || held.getType() == Material.AIR) {
+                        p.sendMessage(color("&cHold an item in your main hand first."));
+                        return true;
+                    }
+                    template = held.clone();
+                    template.setAmount(1);
+                    exact = hasExactMeta(template);
+                } else {
+                    Material mat = Material.matchMaterial(args[1].toUpperCase(Locale.ROOT));
+                    if (mat == null || !isOrderAllowed(mat)) {
+                        p.sendMessage(color("&cUnknown or disallowed item: &f" + args[1]));
+                        return true;
+                    }
+                    template = new ItemStack(mat, 1);
+                }
+                int amount;
+                try {
+                    amount = Integer.parseInt(args[2]);
+                } catch (NumberFormatException e) {
+                    p.sendMessage(color("&cInvalid amount."));
+                    return true;
+                }
+                if (amount < 1 || amount > maxAmount) {
+                    p.sendMessage(color("&cAmount must be between 1 and " + maxAmount + "."));
+                    return true;
+                }
+                SuggestedPrice sug = computeSuggestedBuyPrice(p, template);
+                double unitPrice = sug.price;
+                if (args.length >= 4) {
+                    double parsed = parsePrice(args[3]);
+                    if (parsed <= 0) {
+                        p.sendMessage(color("&cInvalid price."));
+                        return true;
+                    }
+                    unitPrice = clampPrice(parsed);
+                }
+                openCreateOrderGui(p, template, exact, amount, unitPrice, defaultDurationDays, null);
+                return true;
+            }
+            openCatalogGui(p, 0, "");
+            return true;
+        }
+        if (sub.equals("collect") || sub.equals("pickup") || sub.equals("mailbox")) {
+            collectAllWaiting(p);
+            return true;
+        }
+        if (sub.equals("cancel") && args.length >= 2) {
+            try {
+                long id = Long.parseLong(args[1].replace("#", ""));
+                BuyOrder o = orders.get(id);
+                if (o == null || !o.ownerUuid.equals(p.getUniqueId())) {
+                    p.sendMessage(color("&cNo order of yours with ID #" + id + "."));
+                    return true;
+                }
+                cancelOrder(p, o);
+            } catch (NumberFormatException e) {
+                p.sendMessage(color("&cInvalid order ID."));
+            }
+            return true;
+        }
+        openMyOrdersGui(p, 0);
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        String name = cmd.getName().toLowerCase(Locale.ROOT);
+        if (name.equals("orderadmin")) {
+            if (args.length == 1) return filterPrefix(Arrays.asList("reload", "cancel", "list"), args[0]);
+            return Collections.emptyList();
+        }
+        if (name.equals("orders")) {
+            if (args.length == 1) return filterPrefix(Arrays.asList("sell", "search", "deliverable", "view", "price", "help"), args[0]);
+            if (args.length == 2 && args[0].equalsIgnoreCase("sell")) return filterPrefix(Collections.singletonList("all"), args[1]);
+            return Collections.emptyList();
+        }
+        if (name.equals("order")) {
+            if (args.length == 1) return filterPrefix(Arrays.asList("new", "create", "collect", "cancel", "my"), args[0]);
+            if (args.length == 2 && args[0].equalsIgnoreCase("create")) return filterPrefix(Arrays.asList("hand", "DIAMOND", "LEATHER", "PUMPKIN", "GOLD_INGOT", "IRON_INGOT"), args[1]);
+            return Collections.emptyList();
+        }
+        return Collections.emptyList();
+    }
+
+    // -------------------- GUI 1: Orders Board (/orders) --------------------
+
+    public void openBoardGui(Player p, BoardState st) {
+        List<BuyOrder> filtered = getFilteredOrders(p, st);
+        int totalPages = Math.max(1, (int) Math.ceil(filtered.size() / (double) PAGE_SIZE));
+        if (st.page < 0) st.page = 0;
+        if (st.page >= totalPages) st.page = totalPages - 1;
+
+        OrdersBoardHolder holder = new OrdersBoardHolder(st);
+        String title = color("&8Buy Orders (" + (st.page + 1) + "/" + totalPages + ")");
+        Inventory inv = Bukkit.createInventory(holder, 54, title);
+        holder.inv = inv;
+
+        int start = st.page * PAGE_SIZE;
+        for (int i = 0; i < PAGE_SIZE; i++) {
+            int idx = start + i;
+            if (idx >= filtered.size()) break;
+            BuyOrder o = filtered.get(idx);
+            holder.slotToOrderId.put(i, o.id);
+            inv.setItem(i, buildBoardOrderItem(p, o));
+        }
+
+        // Bottom toolbar (45..53)
+        inv.setItem(45, uiBtn(st.page > 0 ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            st.page > 0 ? "&e← Previous Page" : "&8First Page",
+            Collections.singletonList("&7Page " + (st.page + 1) + " of " + totalPages)));
+        inv.setItem(46, uiBtn(Material.HOPPER, "&aSort: &f" + st.sort.label,
+            Collections.singletonList("&7Click to cycle sort order")));
+        inv.setItem(47, uiBtn(st.deliverableOnly ? Material.LIME_DYE : Material.GRAY_DYE,
+            st.deliverableOnly ? "&aFilter: Deliverable Only" : "&7Filter: All Open Orders",
+            Collections.singletonList("&7Show only orders matching your inventory")));
+        inv.setItem(48, uiBtn(Material.COMPASS, "&eSearch Orders",
+            Arrays.asList(
+                st.search.isEmpty() ? "&7Search item or buyer name" : "&7Active: &f" + st.search,
+                "&aLeft-Click: &7Type search",
+                "&cRight-Click: &7Clear search")));
+        inv.setItem(49, uiBtn(Material.EMERALD, "&a&lInstant Sell to Orders",
+            Arrays.asList("&7Sells matching items in your inventory", "&7to the highest-paying orders first!")));
+        inv.setItem(50, uiBtn(Material.GOLD_INGOT, "&6My Orders & Create",
+            Arrays.asList("&7Open orders: &f" + countOpenOrders(p.getUniqueId()) + "/" + maxOpenOrders,
+                "&7Items waiting: &a" + countWaitingItems(p.getUniqueId()),
+                "&eClick to manage or create a new order!")));
+        inv.setItem(51, uiBtn(Material.CHEST, "&bSwitch to /flea Market",
+            Collections.singletonList("&7Browse player sell listings on /flea")));
+        inv.setItem(52, uiBtn(Material.SUNFLOWER, "&eRefresh",
+            Collections.singletonList("&7" + filtered.size() + " open order(s)")));
+        inv.setItem(53, uiBtn(st.page + 1 < totalPages ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            st.page + 1 < totalPages ? "&eNext Page →" : "&8Last Page",
+            Collections.singletonList("&7Page " + (st.page + 1) + " of " + totalPages)));
+
+        p.openInventory(inv);
+    }
+
+    private ItemStack buildBoardOrderItem(Player viewer, BuyOrder o) {
+        ItemStack icon = o.template.clone();
+        icon.setAmount(1);
+        ItemMeta meta = icon.getItemMeta();
+        if (meta != null) {
+            List<String> lore = meta.hasLore() && meta.getLore() != null
+                ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+            int rem = o.getRemaining();
+            lore.add(color("&8&m------------------------"));
+            lore.add(color("&7Buyer: &f" + o.ownerName));
+            lore.add(color("&7Pays: &a&l" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea"));
+            double shopSell = plugin.getShopSellUnitPublic(viewer, o.template);
+            if (shopSell > 0.0) {
+                double pct = ((o.unitPrice - shopSell) / shopSell) * 100.0;
+                int absPct = (int) Math.round(Math.abs(pct));
+                if (o.unitPrice > shopSell + 0.005) {
+                    lore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(shopSell) + " &a(+" + absPct + "% better!)"));
+                } else if (o.unitPrice < shopSell - 0.005) {
+                    lore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(shopSell) + " &c(-" + absPct + "% below /vendor)"));
+                }
+            }
+            lore.add(color("&7Still Wants: &e" + rem + " &8(" + o.delivered + "/" + o.amount + ")"));
+            lore.add(color("&7Escrow Left: &6" + plugin.fmtMoneyPublic(o.escrow)));
+            lore.add(color("&7Ends in: &f" + formatRemainingTime(o.expiresAt)));
+            if (o.ownerUuid.equals(viewer.getUniqueId())) {
+                lore.add(color("&8(Your order — use /order to manage)"));
+            } else {
+                int have = countMatchingInInventory(viewer, o, unpackShulkerBoxes);
+                lore.add(have > 0
+                    ? color("&aYou have " + have + " matching! &eClick to deliver")
+                    : color("&eClick to deliver items"));
+            }
+            meta.setLore(lore);
+            icon.setItemMeta(meta);
+        }
+        return icon;
+    }
+
+    private List<BuyOrder> getFilteredOrders(Player viewer, BoardState st) {
+        List<BuyOrder> out = new ArrayList<>();
+        String q = st.search.toLowerCase(Locale.ROOT).trim();
+        String ownerQ = st.ownerFilter.toLowerCase(Locale.ROOT).trim();
+        for (BuyOrder o : orders.values()) {
+            if (o.getRemaining() <= 0) continue;
+            if (!ownerQ.isEmpty() && !o.ownerName.toLowerCase(Locale.ROOT).contains(ownerQ)) continue;
+            if (!q.isEmpty()) {
+                String itemName = prettyItem(o.template).toLowerCase(Locale.ROOT);
+                if (!itemName.contains(q) && !o.materialName.toLowerCase(Locale.ROOT).contains(q)
+                    && !o.ownerName.toLowerCase(Locale.ROOT).contains(q)) continue;
+            }
+            if (st.deliverableOnly) {
+                if (o.ownerUuid.equals(viewer.getUniqueId())) continue;
+                if (countMatchingInInventory(viewer, o, unpackShulkerBoxes) <= 0) continue;
+            }
+            out.add(o);
+        }
+        switch (st.sort) {
+            case HIGHEST_PRICE -> out.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+            case NEWEST -> out.sort((a, b) -> Long.compare(b.createdAt, a.createdAt));
+            case MOST_NEEDED -> out.sort((a, b) -> Integer.compare(b.getRemaining(), a.getRemaining()));
+            case ENDING_SOON -> out.sort(Comparator.comparingLong(a -> a.expiresAt));
+        }
+        return out;
+    }
+
+    // -------------------- GUI 2: My Orders (/order) --------------------
+
+    public void openMyOrdersGui(Player p, int page) {
+        List<BuyOrder> mine = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (o.ownerUuid.equals(p.getUniqueId())) mine.add(o);
+        }
+        mine.sort((a, b) -> Long.compare(b.createdAt, a.createdAt));
+
+        int totalPages = Math.max(1, (int) Math.ceil(mine.size() / (double) PAGE_SIZE));
+        page = Math.max(0, Math.min(page, totalPages - 1));
+
+        MyOrdersHolder holder = new MyOrdersHolder(page);
+        Inventory inv = Bukkit.createInventory(holder, 54, color("&8Your Buy Orders (" + (page + 1) + "/" + totalPages + ")"));
+        holder.inv = inv;
+
+        int start = page * PAGE_SIZE;
+        for (int i = 0; i < PAGE_SIZE; i++) {
+            int idx = start + i;
+            if (idx >= mine.size()) break;
+            BuyOrder o = mine.get(idx);
+            holder.slotToOrderId.put(i, o.id);
+            ItemStack icon = o.template.clone();
+            icon.setAmount(1);
+            ItemMeta meta = icon.getItemMeta();
+            if (meta != null) {
+                int waiting = o.getPendingCount();
+                List<String> lore = meta.hasLore() && meta.getLore() != null
+                    ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                lore.add(color("&8&m------------------------"));
+                lore.add(color("&8Order #" + o.id));
+                lore.add(color("&7Price: &a" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea"));
+                lore.add(color("&7Progress: &f" + o.delivered + "/" + o.amount + " &8(" + o.getRemaining() + " left)"));
+                lore.add(color("&7Escrow Held: &6" + plugin.fmtMoneyPublic(o.escrow)));
+                lore.add(color("&7Ready to Collect: " + (waiting > 0 ? "&a&l" + waiting + " item(s)" : "&70")));
+                lore.add(color("&7Ends in: &f" + formatRemainingTime(o.expiresAt)));
+                lore.add(color("&8&m------------------------"));
+                if (waiting > 0) lore.add(color("&eLeft-Click: &aCollect Items"));
+                lore.add(color("&eRight-Click: &bAdjust Price"));
+                lore.add(color("&cShift-Right-Click: &7Cancel & Refund"));
+                meta.setLore(lore);
+                icon.setItemMeta(meta);
+            }
+            inv.setItem(i, icon);
+        }
+
+        inv.setItem(45, uiBtn(page > 0 ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            page > 0 ? "&e← Previous Page" : "&8First Page", Collections.emptyList()));
+        inv.setItem(48, uiBtn(Material.BARREL, "&aCollect All Waiting",
+            Collections.singletonList("&7Items waiting: &a" + countWaitingItems(p.getUniqueId()))));
+        inv.setItem(49, uiBtn(Material.EMERALD, "&a&l+ New Buy Order",
+            Arrays.asList(
+                "&7Auto-prices at &a+" + formatPlain(defaultMarkupPercent) + "% &7above /vendor sell!",
+                "&eLeft-Click: &7Pick item from catalog",
+                "&eShift-Click: &7Order the item in your hand",
+                "&8Slots: " + mine.size() + "/" + maxOpenOrders)));
+        inv.setItem(50, uiBtn(Material.BOOK, "&bAll Open Orders (/orders)",
+            Collections.singletonList("&7Browse and deliver to other players' orders")));
+        inv.setItem(53, uiBtn(page + 1 < totalPages ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            page + 1 < totalPages ? "&eNext Page →" : "&8Last Page", Collections.emptyList()));
+
+        p.openInventory(inv);
+    }
+
+    // -------------------- GUI 3: Item Picker Catalog --------------------
+
+    public void openCatalogGui(Player p, int page, String search) {
+        List<Material> mats = buildCatalogList(search);
+        int totalPages = Math.max(1, (int) Math.ceil(mats.size() / (double) PAGE_SIZE));
+        page = Math.max(0, Math.min(page, totalPages - 1));
+
+        OrderCatalogHolder holder = new OrderCatalogHolder(page, search == null ? "" : search);
+        Inventory inv = Bukkit.createInventory(holder, 54, color("&8New Order: Pick Item (" + (page + 1) + "/" + totalPages + ")"));
+        holder.inv = inv;
+
+        int start = page * PAGE_SIZE;
+        for (int i = 0; i < PAGE_SIZE; i++) {
+            int idx = start + i;
+            if (idx >= mats.size()) break;
+            Material m = mats.get(idx);
+            holder.slotToMat.put(i, m);
+            ItemStack it = new ItemStack(m, 1);
+            SuggestedPrice sug = computeSuggestedBuyPrice(p, it);
+            ItemMeta meta = it.getItemMeta();
+            if (meta != null) {
+                List<String> lore = new ArrayList<>();
+                if (sug.shopSellUnit > 0) {
+                    lore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(sug.shopSellUnit) + "/ea"));
+                }
+                lore.add(color("&7Default Order Price: &a" + plugin.fmtMoneyPublic(sug.price) + "/ea"));
+                lore.add(color("&8(" + sug.source + ")"));
+                lore.add(color("&eClick to configure order →"));
+                meta.setLore(lore);
+                it.setItemMeta(meta);
+            }
+            inv.setItem(i, it);
+        }
+
+        ItemStack held = p.getInventory().getItemInMainHand();
+        boolean hasHeld = held != null && held.getType() != Material.AIR && isOrderAllowed(held.getType());
+
+        inv.setItem(45, uiBtn(page > 0 ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            page > 0 ? "&e← Previous Page" : "&8First Page", Collections.emptyList()));
+        inv.setItem(48, uiBtn(Material.COMPASS, "&eSearch Catalog",
+            Arrays.asList(
+                holder.search.isEmpty() ? "&7Find any survival item" : "&7Active: &f" + holder.search,
+                "&aLeft-Click: &7Type item name",
+                "&cRight-Click: &7Clear search")));
+        inv.setItem(49, uiBtn(hasHeld ? held.getType() : Material.PAPER,
+            hasHeld ? "&aOrder Held Item: &f" + prettyItem(held) : "&7Order Held Item",
+            hasHeld
+                ? Arrays.asList("&7Exact item match (supports enchants/books)", "&eClick to order held item!")
+                : Collections.singletonList("&7Hold an item in your hand first")));
+        inv.setItem(50, uiBtn(Material.OAK_DOOR, "&e← Back to My Orders", Collections.emptyList()));
+        inv.setItem(53, uiBtn(page + 1 < totalPages ? Material.ARROW : Material.GRAY_STAINED_GLASS_PANE,
+            page + 1 < totalPages ? "&eNext Page →" : "&8Last Page", Collections.emptyList()));
+
+        p.openInventory(inv);
+    }
+
+    private List<Material> buildCatalogList(String search) {
+        String q = search == null ? "" : search.toLowerCase(Locale.ROOT).trim();
+        List<Material> out = new ArrayList<>();
+        if (q.isEmpty()) {
+            for (Material f : FEATURED_MATERIALS) {
+                if (isOrderAllowed(f)) out.add(f);
+            }
+        }
+        for (Material m : Material.values()) {
+            if (!isOrderAllowed(m)) continue;
+            if (q.isEmpty() && FEATURED_MATERIALS.contains(m)) continue;
+            if (!q.isEmpty()) {
+                String pretty = prettyMaterialName(m).toLowerCase(Locale.ROOT);
+                if (!pretty.contains(q) && !m.name().toLowerCase(Locale.ROOT).contains(q)) continue;
+            }
+            out.add(m);
+        }
+        return out;
+    }
+
+    // -------------------- GUI 4: Create / Edit Order (Auto-Priced +10%) --------------------
+
+    public void openCreateOrderGui(Player p, ItemStack template, boolean exact, int amount, double unitPrice, int durationDays, Long editOrderId) {
+        OrderCreateHolder h = new OrderCreateHolder(template.clone(), exact, amount, clampPrice(unitPrice), durationDays, editOrderId);
+        String title = color(editOrderId != null ? "&8Adjust Order #" + editOrderId + " Price" : "&8New Buy Order");
+        Inventory inv = Bukkit.createInventory(h, 54, title);
+        h.inv = inv;
+
+        // Fill subtle background
+        ItemStack pane = uiBtn(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 54; i++) inv.setItem(i, pane);
+
+        double shopSell = plugin.getShopSellUnitPublic(p, template);
+        double fleaFloor = plugin.findLowestFleaUnitPricePublic(template);
+        double bestOpen = getBestOpenOrderPrice(template, editOrderId);
+        SuggestedPrice sug = computeSuggestedBuyPrice(p, template);
+
+        // Slot 4: Item preview
+        inv.setItem(4, template.clone());
+
+        // Slot 13: Live Price Insight
+        List<String> insightLore = new ArrayList<>();
+        if (shopSell > 0) {
+            double pct = ((h.unitPrice - shopSell) / shopSell) * 100.0;
+            insightLore.add(color("&7/vendor Sell: &f" + plugin.fmtMoneyPublic(shopSell) + "/ea"));
+            insightLore.add(color("&7Default (+10%): &a" + plugin.fmtMoneyPublic(sug.price) + "/ea"));
+            insightLore.add(color("&7Your Bid: " + (h.unitPrice < shopSell - 0.005 ? "&c" : "&a")
+                + (pct >= 0 ? "+" : "") + formatPlain(pct) + "% vs /vendor sell"));
+            if (h.unitPrice < shopSell - 0.005) {
+                insightLore.add(color("&c⚠ Below /vendor sell — unlikely to fill!"));
+            }
+        } else {
+            insightLore.add(color("&7/vendor Sell: &8Not sold in /vendor"));
+        }
+        if (fleaFloor > 0) {
+            insightLore.add(color("&7Cheapest /flea: &b" + plugin.fmtMoneyPublic(fleaFloor) + "/ea"));
+            if (fleaFloor <= h.unitPrice) {
+                insightLore.add(color("&e⚠ Already cheaper on /flea right now!"));
+            }
+        }
+        if (bestOpen > 0) {
+            insightLore.add(color("&7Best Open /order: &6" + plugin.fmtMoneyPublic(bestOpen) + "/ea"));
+        } else {
+            insightLore.add(color("&7Best Open /order: &aNone (You'll be #1!)"));
+        }
+        inv.setItem(13, uiBtn(Material.SPYGLASS, "&b&lMarket Price Insight", insightLore));
+
+        // Price controls row (slots 19..25)
+        inv.setItem(19, uiBtn(Material.RED_STAINED_GLASS_PANE, "&c-10%", Collections.singletonList("&7Lower unit price by 10%")));
+        inv.setItem(20, uiBtn(Material.ORANGE_STAINED_GLASS_PANE, "&c-5%", Collections.singletonList("&7Lower unit price by 5%")));
+        inv.setItem(21, uiBtn(Material.GOLD_INGOT, "&a&lPrice Each: &f" + plugin.fmtMoneyPublic(h.unitPrice),
+            Arrays.asList("&7Auto-default: &a" + plugin.fmtMoneyPublic(sug.price) + " &8(" + sug.source + ")",
+                "&eClick to type custom price (e.g. 2.5k)")));
+        inv.setItem(22, uiBtn(Material.LIME_STAINED_GLASS_PANE, "&a+5%", Collections.singletonList("&7Raise unit price by 5%")));
+        inv.setItem(23, uiBtn(Material.GREEN_STAINED_GLASS_PANE, "&a+10%", Collections.singletonList("&7Raise unit price by 10%")));
+        inv.setItem(24, uiBtn(Material.EMERALD_BLOCK, "&a&l+25%", Collections.singletonList("&7Raise unit price by 25%")));
+        inv.setItem(25, uiBtn(Material.NETHER_STAR,
+            bestOpen > 0 ? "&6Outbid Best (+1%)" : "&7Reset to Default (+10%)",
+            Collections.singletonList(bestOpen > 0
+                ? "&7Set to &6" + plugin.fmtMoneyPublic(round2(bestOpen * 1.01)) + "/ea"
+                : "&7Reset to &a" + plugin.fmtMoneyPublic(sug.price) + "/ea")));
+
+        // Amount controls row (slots 28..34) — only for new orders
+        if (editOrderId == null) {
+            inv.setItem(28, uiBtn(Material.RED_CONCRETE, "&c-64", Collections.emptyList()));
+            inv.setItem(29, uiBtn(Material.ORANGE_CONCRETE, "&c-16", Collections.emptyList()));
+            inv.setItem(31, uiBtn(Material.CHEST, "&b&lAmount: &f" + h.amount,
+                Collections.singletonList("&eClick to type exact amount in chat")));
+            inv.setItem(33, uiBtn(Material.LIME_CONCRETE, "&a+16", Collections.emptyList()));
+            inv.setItem(34, uiBtn(Material.GREEN_CONCRETE, "&a+64", Collections.emptyList()));
+            inv.setItem(30, uiBtn(Material.CLOCK, "&eDuration: &f" + h.durationDays + " days",
+                Collections.singletonList("&7Click to cycle (1d / 3d / 7d / 14d / 30d)")));
+            inv.setItem(32, uiBtn(Material.EMERALD_ORE, "&a+256", Collections.emptyList()));
+        }
+
+        // Bottom Confirm / Cancel row
+        double totalCost;
+        String confirmSub;
+        if (editOrderId != null) {
+            BuyOrder existing = orders.get(editOrderId);
+            int rem = existing != null ? existing.getRemaining() : 0;
+            double newEscrow = round2(rem * h.unitPrice);
+            double oldEscrow = existing != null ? existing.escrow : 0.0;
+            totalCost = round2(newEscrow - oldEscrow);
+            confirmSub = totalCost > 0
+                ? "&7Additional Charge: &6" + plugin.fmtMoneyPublic(totalCost)
+                : totalCost < 0 ? "&7Refund to You: &a" + plugin.fmtMoneyPublic(-totalCost) : "&7No balance change";
+        } else {
+            totalCost = round2(h.amount * h.unitPrice);
+            confirmSub = "&7Escrow Held Now: &6" + plugin.fmtMoneyPublic(totalCost);
+        }
+        double bal = plugin.getEconomyPublic().getBalance(p);
+        inv.setItem(45, uiBtn(Material.OAK_DOOR, "&c← Cancel", Collections.emptyList()));
+        inv.setItem(49, uiBtn(Material.LIME_CONCRETE,
+            editOrderId != null ? "&a&lSave Price Change" : "&a&lCreate Buy Order",
+            Arrays.asList(
+                "&f" + (editOrderId != null ? "Update Order #" + editOrderId : h.amount + "× " + prettyItem(template))
+                    + " &7@ &a" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
+                confirmSub,
+                "&7Your Balance: &f" + plugin.fmtMoneyPublic(bal),
+                "&7Tax: &a0% (Free!)"
+            )));
+
+        p.openInventory(inv);
+    }
+
+    // -------------------- GUI 5: Deliver to Order --------------------
+
+    public void openDeliverGui(Player p, BuyOrder o) {
+        OrderDeliverHolder h = new OrderDeliverHolder(o.id);
+        Inventory inv = Bukkit.createInventory(h, 54, color("&8Deliver to " + o.ownerName + " (" + o.getRemaining() + " left)"));
+        h.inv = inv;
+
+        ItemStack bar = uiBtn(Material.BLACK_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 36; i < 45; i++) inv.setItem(i, bar);
+
+        inv.setItem(45, uiBtn(Material.OAK_DOOR, "&c← Cancel", Collections.singletonList("&7Returns any placed items")));
+        inv.setItem(47, uiBtn(Material.HOPPER, "&bAdd Matching From Inventory",
+            Collections.singletonList("&7Moves matching items (unpacks shulkers!)")));
+        inv.setItem(49, uiBtn(Material.LIME_CONCRETE, "&a&lConfirm Delivery",
+            Arrays.asList(
+                "&7Pays &a" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea (0% tax)",
+                "&7Order needs up to &e" + o.getRemaining() + "x " + prettyItem(o.template),
+                "&7Extra items are safely returned")));
+        ItemStack preview = o.template.clone();
+        preview.setAmount(1);
+        inv.setItem(53, preview);
+
+        p.openInventory(inv);
+    }
+
+    // -------------------- GUI 6: Instant Sell Confirm (/orders sell [all]) --------------------
+
+    public void openSellConfirmGui(Player p, boolean sellAll) {
+        List<SellPlanEntry> plan = computeSellPlan(p, sellAll);
+        if (plan.isEmpty()) {
+            p.sendMessage(color(sellAll
+                ? "&eNo items in your inventory match any open buy orders right now."
+                : "&eYour held item doesn't match any open buy orders right now."));
+            return;
+        }
+        int totalQty = 0;
+        double totalGross = 0.0;
+        for (SellPlanEntry e : plan) {
+            totalQty += e.qty;
+            totalGross += e.qty * e.order.unitPrice;
+        }
+        totalGross = round2(totalGross);
+        double tax = round2(totalGross * (sellerTaxPercent / 100.0));
+        double net = round2(totalGross - tax);
+
+        OrderSellConfirmHolder h = new OrderSellConfirmHolder(sellAll, plan, net);
+        Inventory inv = Bukkit.createInventory(h, 27, color("&8Sell " + totalQty + " items to Orders?"));
+        h.inv = inv;
+
+        ItemStack pane = uiBtn(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
+
+        inv.setItem(11, uiBtn(Material.RED_CONCRETE, "&cCancel", Collections.emptyList()));
+        inv.setItem(13, uiBtn(Material.EMERALD, "&a&lTotal Payout: " + plugin.fmtMoneyPublic(net),
+            Arrays.asList(
+                "&7Items to deliver: &f" + totalQty,
+                "&7Orders matched: &f" + plan.size(),
+                tax > 0 ? "&7Tax: &c-" + plugin.fmtMoneyPublic(tax) : "&7Tax: &a0%"
+            )));
+        inv.setItem(15, uiBtn(Material.LIME_CONCRETE, "&a&lConfirm Sell", Collections.singletonList("&7Highest-paying orders filled first")));
+
+        p.openInventory(inv);
+    }
+
+    private List<SellPlanEntry> computeSellPlan(Player p, boolean sellAll) {
+        List<SellPlanEntry> plan = new ArrayList<>();
+        List<BuyOrder> sorted = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(p.getUniqueId()) && o.getRemaining() > 0) sorted.add(o);
+        }
+        sorted.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+
+        // Track remaining counts per slot so we don't double-sell
+        Map<Integer, Integer> availBySlot = new HashMap<>();
+        int start = sellAll ? 0 : p.getInventory().getHeldItemSlot();
+        int end = sellAll ? 35 : start;
+        for (int s = start; s <= end; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it != null && it.getType() != Material.AIR) availBySlot.put(s, it.getAmount());
+        }
+        Map<Long, Integer> remByOrder = new HashMap<>();
+        for (BuyOrder o : sorted) remByOrder.put(o.id, o.getRemaining());
+
+        for (BuyOrder o : sorted) {
+            int rem = remByOrder.getOrDefault(o.id, 0);
+            if (rem <= 0) continue;
+            int totalTaken = 0;
+            for (int s = start; s <= end && rem > 0; s++) {
+                int avail = availBySlot.getOrDefault(s, 0);
+                if (avail <= 0) continue;
+                ItemStack it = p.getInventory().getItem(s);
+                if (!matchesOrderTemplate(o, it)) continue;
+                int take = Math.min(avail, rem);
+                availBySlot.put(s, avail - take);
+                rem -= take;
+                totalTaken += take;
+            }
+            if (totalTaken > 0) {
+                remByOrder.put(o.id, rem);
+                plan.add(new SellPlanEntry(o, totalTaken));
+            }
+        }
+        return plan;
+    }
+
+    // -------------------- Click & Close Event Handlers --------------------
+
+    @EventHandler
+    public void onInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        InventoryHolder holder = event.getInventory().getHolder();
+
+        if (holder instanceof OrdersBoardHolder bh) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot < 0 || slot >= 54) return;
+            if (slot == 45 && bh.state.page > 0) { bh.state.page--; openBoardGui(p, bh.state); return; }
+            if (slot == 46) { bh.state.sort = bh.state.sort.next(); bh.state.page = 0; openBoardGui(p, bh.state); return; }
+            if (slot == 47) { bh.state.deliverableOnly = !bh.state.deliverableOnly; bh.state.page = 0; openBoardGui(p, bh.state); return; }
+            if (slot == 48) {
+                if (event.getClick() == ClickType.RIGHT) { bh.state.search = ""; bh.state.page = 0; openBoardGui(p, bh.state); return; }
+                pendingChat.put(p.getUniqueId(), PendingChatInput.forBoardSearch(bh.state));
+                p.closeInventory();
+                p.sendMessage(color("&8[&aOrders&8] &eType item or buyer name to search (or &ccancel&e):"));
+                return;
+            }
+            if (slot == 49) { openSellConfirmGui(p, true); return; }
+            if (slot == 50) { openMyOrdersGui(p, 0); return; }
+            if (slot == 51) { plugin.openMarketGuiPublic(p); return; }
+            if (slot == 52) { openBoardGui(p, bh.state); return; }
+            if (slot == 53) { bh.state.page++; openBoardGui(p, bh.state); return; }
+            Long orderId = bh.slotToOrderId.get(slot);
+            if (orderId != null) {
+                BuyOrder o = orders.get(orderId);
+                if (o == null || o.getRemaining() <= 0) { openBoardGui(p, bh.state); return; }
+                if (o.ownerUuid.equals(p.getUniqueId())) { openMyOrdersGui(p, 0); return; }
+                openDeliverGui(p, o);
+            }
+            return;
+        }
+
+        if (holder instanceof MyOrdersHolder mh) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot < 0 || slot >= 54) return;
+            if (slot == 45 && mh.page > 0) { openMyOrdersGui(p, mh.page - 1); return; }
+            if (slot == 48) { collectAllWaiting(p); openMyOrdersGui(p, mh.page); return; }
+            if (slot == 49) {
+                if (countOpenOrders(p.getUniqueId()) >= maxOpenOrders) {
+                    p.sendMessage(color("&cYou already have " + maxOpenOrders + " open buy orders."));
+                    return;
+                }
+                if (event.isShiftClick()) {
+                    ItemStack held = p.getInventory().getItemInMainHand();
+                    if (held == null || held.getType() == Material.AIR || !isOrderAllowed(held.getType())) {
+                        p.sendMessage(color("&cHold a valid item in your hand first."));
+                        return;
+                    }
+                    ItemStack tpl = held.clone(); tpl.setAmount(1);
+                    SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
+                    openCreateOrderGui(p, tpl, hasExactMeta(tpl), 64, sug.price, defaultDurationDays, null);
+                } else {
+                    openCatalogGui(p, 0, "");
+                }
+                return;
+            }
+            if (slot == 50) { openBoardGui(p, new BoardState()); return; }
+            if (slot == 53) { openMyOrdersGui(p, mh.page + 1); return; }
+            Long orderId = mh.slotToOrderId.get(slot);
+            if (orderId != null) {
+                BuyOrder o = orders.get(orderId);
+                if (o == null || !o.ownerUuid.equals(p.getUniqueId())) { openMyOrdersGui(p, mh.page); return; }
+                if (event.getClick() == ClickType.SHIFT_RIGHT) {
+                    cancelOrder(p, o);
+                    openMyOrdersGui(p, mh.page);
+                } else if (event.getClick() == ClickType.RIGHT) {
+                    openCreateOrderGui(p, o.template, o.exactMatch, o.amount, o.unitPrice, defaultDurationDays, o.id);
+                } else {
+                    if (o.getPendingCount() > 0) {
+                        collectOrderItems(p, o);
+                        saveOrders();
+                    }
+                    openMyOrdersGui(p, mh.page);
+                }
+            }
+            return;
+        }
+
+        if (holder instanceof OrderCatalogHolder ch) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot < 0 || slot >= 54) return;
+            if (slot == 45 && ch.page > 0) { openCatalogGui(p, ch.page - 1, ch.search); return; }
+            if (slot == 48) {
+                if (event.getClick() == ClickType.RIGHT) { openCatalogGui(p, 0, ""); return; }
+                pendingChat.put(p.getUniqueId(), PendingChatInput.forCatalogSearch());
+                p.closeInventory();
+                p.sendMessage(color("&8[&aOrders&8] &eType item name to search catalog (or &ccancel&e):"));
+                return;
+            }
+            if (slot == 49) {
+                ItemStack held = p.getInventory().getItemInMainHand();
+                if (held == null || held.getType() == Material.AIR || !isOrderAllowed(held.getType())) {
+                    p.sendMessage(color("&cHold a valid item in your hand first."));
+                    return;
+                }
+                ItemStack tpl = held.clone(); tpl.setAmount(1);
+                SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
+                openCreateOrderGui(p, tpl, hasExactMeta(tpl), 64, sug.price, defaultDurationDays, null);
+                return;
+            }
+            if (slot == 50) { openMyOrdersGui(p, 0); return; }
+            if (slot == 53) { openCatalogGui(p, ch.page + 1, ch.search); return; }
+            Material mat = ch.slotToMat.get(slot);
+            if (mat != null) {
+                ItemStack tpl = new ItemStack(mat, 1);
+                SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
+                openCreateOrderGui(p, tpl, false, 64, sug.price, defaultDurationDays, null);
+            }
+            return;
+        }
+
+        if (holder instanceof OrderCreateHolder ch) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot < 0 || slot >= 54) return;
+            SuggestedPrice sug = computeSuggestedBuyPrice(p, ch.template);
+            double bestOpen = getBestOpenOrderPrice(ch.template, ch.editOrderId);
+
+            if (slot == 19) { ch.unitPrice = clampPrice(ch.unitPrice * 0.90); reopenCreate(p, ch); return; }
+            if (slot == 20) { ch.unitPrice = clampPrice(ch.unitPrice * 0.95); reopenCreate(p, ch); return; }
+            if (slot == 21) {
+                pendingChat.put(p.getUniqueId(), PendingChatInput.forCustomPrice(ch));
+                p.closeInventory();
+                p.sendMessage(color("&8[&aOrders&8] &eType price per item (2.5k, 1m work) or &ccancel&e:"));
+                return;
+            }
+            if (slot == 22) { ch.unitPrice = clampPrice(ch.unitPrice * 1.05); reopenCreate(p, ch); return; }
+            if (slot == 23) { ch.unitPrice = clampPrice(ch.unitPrice * 1.10); reopenCreate(p, ch); return; }
+            if (slot == 24) { ch.unitPrice = clampPrice(ch.unitPrice * 1.25); reopenCreate(p, ch); return; }
+            if (slot == 25) {
+                ch.unitPrice = bestOpen > 0 ? clampPrice(bestOpen * 1.01) : sug.price;
+                reopenCreate(p, ch);
+                return;
+            }
+            if (ch.editOrderId == null) {
+                if (slot == 28) { ch.amount = Math.max(1, ch.amount - 64); reopenCreate(p, ch); return; }
+                if (slot == 29) { ch.amount = Math.max(1, ch.amount - 16); reopenCreate(p, ch); return; }
+                if (slot == 30) {
+                    int idx = 0;
+                    for (int i = 0; i < DURATION_DAYS_OPTIONS.length; i++) {
+                        if (DURATION_DAYS_OPTIONS[i] == ch.durationDays) { idx = i; break; }
+                    }
+                    ch.durationDays = DURATION_DAYS_OPTIONS[(idx + 1) % DURATION_DAYS_OPTIONS.length];
+                    reopenCreate(p, ch);
+                    return;
+                }
+                if (slot == 31) {
+                    pendingChat.put(p.getUniqueId(), PendingChatInput.forCustomAmount(ch));
+                    p.closeInventory();
+                    p.sendMessage(color("&8[&aOrders&8] &eType amount (1 to " + maxAmount + ") or &ccancel&e:"));
+                    return;
+                }
+                if (slot == 32) { ch.amount = Math.min(maxAmount, ch.amount + 256); reopenCreate(p, ch); return; }
+                if (slot == 33) { ch.amount = Math.min(maxAmount, ch.amount + 16); reopenCreate(p, ch); return; }
+                if (slot == 34) { ch.amount = Math.min(maxAmount, ch.amount + 64); reopenCreate(p, ch); return; }
+            }
+            if (slot == 45) { openMyOrdersGui(p, 0); return; }
+            if (slot == 49) {
+                if (ch.editOrderId != null) {
+                    applyPriceUpdate(p, ch);
+                } else {
+                    createOrder(p, ch);
+                }
+            }
+            return;
+        }
+
+        if (holder instanceof OrderDeliverHolder dh) {
+            int raw = event.getRawSlot();
+            if (raw >= 36 && raw < 54) {
+                event.setCancelled(true);
+                BuyOrder o = orders.get(dh.orderId);
+                if (o == null) { p.closeInventory(); return; }
+                if (raw == 45) { p.closeInventory(); openBoardGui(p, new BoardState()); return; }
+                if (raw == 47) { fillDeliverGuiFromInventory(p, dh, o); return; }
+                if (raw == 49) { confirmDelivery(p, dh, o); }
+            }
+            return;
+        }
+
+        if (holder instanceof OrderSellConfirmHolder sh) {
+            event.setCancelled(true);
+            int slot = event.getRawSlot();
+            if (slot == 11) { p.closeInventory(); return; }
+            if (slot == 15 && !sh.consumed) {
+                sh.consumed = true;
+                executeSellPlan(p, sh);
+                p.closeInventory();
+            }
+        }
+    }
+
+    @EventHandler
+    public void onInventoryClose(InventoryCloseEvent event) {
+        if (!(event.getPlayer() instanceof Player p)) return;
+        if (event.getInventory().getHolder() instanceof OrderDeliverHolder dh && !dh.consumed) {
+            dh.consumed = true;
+            for (int i = 0; i < DELIVER_SLOTS; i++) {
+                ItemStack it = event.getInventory().getItem(i);
+                if (it != null && it.getType() != Material.AIR && !isOrderUi(it)) {
+                    plugin.returnItemSafelyPublic(p, it);
+                    event.getInventory().setItem(i, null);
+                }
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onChat(AsyncPlayerChatEvent event) {
+        Player p = event.getPlayer();
+        PendingChatInput pending = pendingChat.remove(p.getUniqueId());
+        if (pending == null) return;
+        event.setCancelled(true);
+        String msg = event.getMessage().trim();
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!p.isOnline()) return;
+            if (msg.equalsIgnoreCase("cancel")) {
+                p.sendMessage(color("&7Cancelled."));
+                if (pending.type == ChatType.BOARD_SEARCH) openBoardGui(p, pending.boardState);
+                else if (pending.type == ChatType.CATALOG_SEARCH) openCatalogGui(p, 0, "");
+                else if (pending.createHolder != null) reopenCreate(p, pending.createHolder);
+                return;
+            }
+            switch (pending.type) {
+                case BOARD_SEARCH -> {
+                    pending.boardState.search = msg;
+                    pending.boardState.page = 0;
+                    openBoardGui(p, pending.boardState);
+                }
+                case CATALOG_SEARCH -> openCatalogGui(p, 0, msg);
+                case CUSTOM_PRICE -> {
+                    double parsed = parsePrice(msg);
+                    if (parsed <= 0) p.sendMessage(color("&cInvalid price."));
+                    else pending.createHolder.unitPrice = clampPrice(parsed);
+                    reopenCreate(p, pending.createHolder);
+                }
+                case CUSTOM_AMOUNT -> {
+                    try {
+                        int amt = Integer.parseInt(msg.replace(",", ""));
+                        if (amt < 1 || amt > maxAmount) p.sendMessage(color("&cAmount must be 1 to " + maxAmount + "."));
+                        else pending.createHolder.amount = amt;
+                    } catch (NumberFormatException e) {
+                        p.sendMessage(color("&cInvalid whole number."));
+                    }
+                    reopenCreate(p, pending.createHolder);
+                }
+            }
+        });
+    }
+
+    private void reopenCreate(Player p, OrderCreateHolder ch) {
+        openCreateOrderGui(p, ch.template, ch.exactMatch, ch.amount, ch.unitPrice, ch.durationDays, ch.editOrderId);
+    }
+
+    // -------------------- Order Lifecycle Actions --------------------
+
+    private void createOrder(Player p, OrderCreateHolder ch) {
+        if (countOpenOrders(p.getUniqueId()) >= maxOpenOrders) {
+            p.sendMessage(color("&cYou already have " + maxOpenOrders + " open orders."));
+            return;
+        }
+        double total = round2(ch.amount * ch.unitPrice);
+        Economy econ = plugin.getEconomyPublic();
+        if (econ.getBalance(p) < total) {
+            p.sendMessage(color("&cInsufficient funds. Need &6" + plugin.fmtMoneyPublic(total)
+                + "&c, you have &f" + plugin.fmtMoneyPublic(econ.getBalance(p)) + "&c."));
+            return;
+        }
+        EconomyResponse resp = econ.withdrawPlayer(p, total);
+        if (!resp.transactionSuccess()) {
+            p.sendMessage(color("&cPayment failed: " + resp.errorMessage));
+            return;
+        }
+        BuyOrder o = new BuyOrder();
+        o.id = nextOrderId++;
+        o.legacyId = "";
+        o.ownerUuid = p.getUniqueId();
+        o.ownerName = p.getName();
+        o.template = ch.template.clone();
+        o.template.setAmount(1);
+        o.materialName = o.template.getType().name();
+        o.exactMatch = ch.exactMatch;
+        o.amount = ch.amount;
+        o.delivered = 0;
+        o.collected = 0;
+        o.unitPrice = round2(ch.unitPrice);
+        o.escrow = total;
+        o.createdAt = System.currentTimeMillis();
+        o.expiresAt = o.createdAt + (ch.durationDays * 86_400_000L);
+        orders.put(o.id, o);
+        saveOrders();
+
+        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
+        p.sendMessage(color("&8[&aOrders&8] &aOrder #" + o.id + " created: &f" + o.amount + "× " + prettyItem(o.template)
+            + " &a@ &6" + plugin.fmtMoneyPublic(o.unitPrice) + "&a/ea (&6" + plugin.fmtMoneyPublic(total) + " held)."));
+        if (broadcastNewOrders) {
+            long now = System.currentTimeMillis();
+            long last = lastBroadcastMs.getOrDefault(p.getUniqueId(), 0L);
+            if (now - last >= broadcastCooldownSeconds * 1000L) {
+                lastBroadcastMs.put(p.getUniqueId(), now);
+                Bukkit.broadcastMessage(color("&8[&aOrders&8] &f" + p.getName() + " &7is buying &e" + o.amount + "× "
+                    + prettyItem(o.template) + " &7for &a" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea! &8(/orders)"));
+            }
+        }
+        openMyOrdersGui(p, 0);
+    }
+
+    private void applyPriceUpdate(Player p, OrderCreateHolder ch) {
+        BuyOrder o = orders.get(ch.editOrderId);
+        if (o == null || !o.ownerUuid.equals(p.getUniqueId())) {
+            p.sendMessage(color("&cThat order is no longer active."));
+            openMyOrdersGui(p, 0);
+            return;
+        }
+        int rem = o.getRemaining();
+        double newEscrow = round2(rem * ch.unitPrice);
+        double diff = round2(newEscrow - o.escrow);
+        Economy econ = plugin.getEconomyPublic();
+        if (diff > 0.005) {
+            if (econ.getBalance(p) < diff) {
+                p.sendMessage(color("&cNeed &6" + plugin.fmtMoneyPublic(diff) + "&c more to raise this order."));
+                return;
+            }
+            EconomyResponse resp = econ.withdrawPlayer(p, diff);
+            if (!resp.transactionSuccess()) {
+                p.sendMessage(color("&cPayment failed: " + resp.errorMessage));
+                return;
+            }
+        } else if (diff < -0.005) {
+            econ.depositPlayer(p, -diff);
+        }
+        o.unitPrice = round2(ch.unitPrice);
+        o.escrow = newEscrow;
+        saveOrders();
+        p.sendMessage(color("&8[&aOrders&8] &aUpdated Order #" + o.id + " to &6"
+            + plugin.fmtMoneyPublic(o.unitPrice) + "&a/ea (escrow: " + plugin.fmtMoneyPublic(o.escrow) + ")."));
+        openMyOrdersGui(p, 0);
+    }
+
+    private void cancelOrder(Player p, BuyOrder o) {
+        orders.remove(o.id);
+        double refund = round2(o.escrow);
+        if (refund > 0.005) {
+            plugin.getEconomyPublic().depositPlayer(p, refund);
+        }
+        if (!o.pendingItems.isEmpty()) {
+            orphanPickup.computeIfAbsent(o.ownerUuid, k -> new ArrayList<>()).addAll(o.pendingItems);
+        }
+        saveOrders();
+        p.sendMessage(color("&8[&aOrders&8] &eCancelled Order #" + o.id + ". Refunded &a"
+            + plugin.fmtMoneyPublic(refund) + "&e."));
+        if (!o.pendingItems.isEmpty()) {
+            collectAllWaiting(p);
+        }
+    }
+
+    private void collectOrderItems(Player p, BuyOrder o) {
+        List<ItemStack> remaining = new ArrayList<>();
+        int taken = 0;
+        for (ItemStack it : o.pendingItems) {
+            HashMap<Integer, ItemStack> left = p.getInventory().addItem(it.clone());
+            if (left.isEmpty()) {
+                taken += it.getAmount();
+            } else {
+                int notFit = 0;
+                for (ItemStack l : left.values()) {
+                    remaining.add(l);
+                    notFit += l.getAmount();
+                }
+                taken += (it.getAmount() - notFit);
+            }
+        }
+        o.pendingItems.clear();
+        o.pendingItems.addAll(remaining);
+        o.collected += taken;
+        if (taken > 0) {
+            p.sendMessage(color("&8[&aOrders&8] &aCollected &f" + taken + "× " + prettyItem(o.template) + "&a."));
+            p.playSound(p.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.8f, 1.1f);
+        }
+        if (!remaining.isEmpty()) {
+            p.sendMessage(color("&eInventory full! Some items remain waiting in /order."));
+        }
+        if (o.getRemaining() <= 0 && o.pendingItems.isEmpty()) {
+            orders.remove(o.id);
+        }
+    }
+
+    private void collectAllWaiting(Player p) {
+        int total = 0;
+        List<Long> orderIds = new ArrayList<>(orders.keySet());
+        for (Long id : orderIds) {
+            BuyOrder o = orders.get(id);
+            if (o != null && o.ownerUuid.equals(p.getUniqueId()) && !o.pendingItems.isEmpty()) {
+                int before = o.getPendingCount();
+                collectOrderItems(p, o);
+                total += (before - o.getPendingCount());
+            }
+        }
+        List<ItemStack> orphans = orphanPickup.get(p.getUniqueId());
+        if (orphans != null && !orphans.isEmpty()) {
+            List<ItemStack> leftAll = new ArrayList<>();
+            for (ItemStack it : orphans) {
+                HashMap<Integer, ItemStack> left = p.getInventory().addItem(it.clone());
+                if (left.isEmpty()) {
+                    total += it.getAmount();
+                } else {
+                    for (ItemStack l : left.values()) leftAll.add(l);
+                    int nf = left.values().stream().mapToInt(ItemStack::getAmount).sum();
+                    total += (it.getAmount() - nf);
+                }
+            }
+            if (leftAll.isEmpty()) orphanPickup.remove(p.getUniqueId());
+            else orphanPickup.put(p.getUniqueId(), leftAll);
+        }
+        saveOrders();
+        if (total == 0) {
+            p.sendMessage(color("&8[&aOrders&8] &7No items waiting to collect."));
+        }
+    }
+
+    private void fillDeliverGuiFromInventory(Player p, OrderDeliverHolder dh, BuyOrder o) {
+        int spaceNeeded = o.getRemaining();
+        for (int i = 0; i < DELIVER_SLOTS; i++) {
+            ItemStack cur = dh.inv.getItem(i);
+            if (cur != null && cur.getType() != Material.AIR) spaceNeeded -= cur.getAmount();
+        }
+        if (spaceNeeded <= 0) return;
+
+        for (int s = 0; s < 36 && spaceNeeded > 0; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            if (matchesOrderTemplate(o, it)) {
+                int move = Math.min(it.getAmount(), spaceNeeded);
+                ItemStack piece = it.clone();
+                piece.setAmount(move);
+                HashMap<Integer, ItemStack> left = dh.inv.addItem(piece);
+                int notAdded = left.values().stream().mapToInt(ItemStack::getAmount).sum();
+                int moved = move - notAdded;
+                if (moved > 0) {
+                    if (moved >= it.getAmount()) p.getInventory().setItem(s, null);
+                    else { it.setAmount(it.getAmount() - moved); p.getInventory().setItem(s, it); }
+                    spaceNeeded -= moved;
+                }
+            } else if (unpackShulkerBoxes && it.getType().name().endsWith("SHULKER_BOX")
+                && it.getItemMeta() instanceof BlockStateMeta bsm
+                && bsm.getBlockState() instanceof ShulkerBox box) {
+                Inventory bi = box.getInventory();
+                boolean changed = false;
+                for (int bs = 0; bs < bi.getSize() && spaceNeeded > 0; bs++) {
+                    ItemStack bit = bi.getItem(bs);
+                    if (bit == null || bit.getType() == Material.AIR || !matchesOrderTemplate(o, bit)) continue;
+                    int move = Math.min(bit.getAmount(), spaceNeeded);
+                    ItemStack piece = bit.clone();
+                    piece.setAmount(move);
+                    HashMap<Integer, ItemStack> left = dh.inv.addItem(piece);
+                    int notAdded = left.values().stream().mapToInt(ItemStack::getAmount).sum();
+                    int moved = move - notAdded;
+                    if (moved > 0) {
+                        if (moved >= bit.getAmount()) bi.setItem(bs, null);
+                        else { bit.setAmount(bit.getAmount() - moved); bi.setItem(bs, bit); }
+                        spaceNeeded -= moved;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    bsm.setBlockState(box);
+                    it.setItemMeta(bsm);
+                    p.getInventory().setItem(s, it);
+                }
+            }
+        }
+    }
+
+    private void confirmDelivery(Player p, OrderDeliverHolder dh, BuyOrder o) {
+        int remaining = o.getRemaining();
+        int deliveredQty = 0;
+        List<ItemStack> accepted = new ArrayList<>();
+        List<ItemStack> rejected = new ArrayList<>();
+
+        for (int i = 0; i < DELIVER_SLOTS; i++) {
+            ItemStack it = dh.inv.getItem(i);
+            if (it == null || it.getType() == Material.AIR) continue;
+            dh.inv.setItem(i, null);
+            if (remaining > 0 && matchesOrderTemplate(o, it)) {
+                int take = Math.min(it.getAmount(), remaining);
+                ItemStack acc = it.clone();
+                acc.setAmount(take);
+                accepted.add(acc);
+                deliveredQty += take;
+                remaining -= take;
+                if (take < it.getAmount()) {
+                    ItemStack extra = it.clone();
+                    extra.setAmount(it.getAmount() - take);
+                    rejected.add(extra);
+                }
+            } else {
+                rejected.add(it);
+            }
+        }
+        dh.consumed = true;
+        for (ItemStack r : rejected) plugin.returnItemSafelyPublic(p, r);
+
+        if (deliveredQty <= 0) {
+            p.sendMessage(color("&cNo matching items placed to deliver."));
+            openBoardGui(p, new BoardState());
+            return;
+        }
+        double payout = settleDelivery(p, o, deliveredQty, accepted);
+        p.sendMessage(color("&8[&aOrders&8] &aDelivered &f" + deliveredQty + "× " + prettyItem(o.template)
+            + " &afor &6" + plugin.fmtMoneyPublic(payout) + "&a!"));
+        p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.6f);
+        openBoardGui(p, new BoardState());
+    }
+
+    private void executeSellPlan(Player p, OrderSellConfirmHolder sh) {
+        int totalQty = 0;
+        double totalNet = 0.0;
+        for (SellPlanEntry entry : sh.plan) {
+            BuyOrder o = orders.get(entry.order.id);
+            if (o == null || o.getRemaining() <= 0) continue;
+            int need = Math.min(entry.qty, o.getRemaining());
+            int moved = 0;
+            List<ItemStack> taken = new ArrayList<>();
+            for (int s = 0; s < 36 && moved < need; s++) {
+                if (!sh.sellAll && s != p.getInventory().getHeldItemSlot()) continue;
+                ItemStack it = p.getInventory().getItem(s);
+                if (!matchesOrderTemplate(o, it)) continue;
+                int take = Math.min(it.getAmount(), need - moved);
+                ItemStack piece = it.clone();
+                piece.setAmount(take);
+                taken.add(piece);
+                if (take >= it.getAmount()) p.getInventory().setItem(s, null);
+                else { it.setAmount(it.getAmount() - take); p.getInventory().setItem(s, it); }
+                moved += take;
+            }
+            if (moved > 0) {
+                totalQty += moved;
+                totalNet += settleDelivery(p, o, moved, taken);
+            }
+        }
+        if (totalQty > 0) {
+            p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.6f);
+            p.sendMessage(color("&8[&aOrders&8] &aSold &f" + totalQty + " item(s) &ato open buy orders for &6"
+                + plugin.fmtMoneyPublic(totalNet) + "&a!"));
+        } else {
+            p.sendMessage(color("&eNothing was sold (orders may have been filled first)."));
+        }
+    }
+
+    private double settleDelivery(Player seller, BuyOrder o, int qty, List<ItemStack> accepted) {
+        double gross = round2(Math.min(o.escrow, qty * o.unitPrice));
+        double tax = round2(gross * (sellerTaxPercent / 100.0));
+        double net = round2(gross - tax);
+
+        o.delivered += qty;
+        o.escrow = round2(Math.max(0.0, o.escrow - gross));
+        o.pendingItems.addAll(accepted);
+        plugin.getEconomyPublic().depositPlayer(seller, net);
+
+        addNotice(o.ownerUuid, "&f" + seller.getName() + " &adelivered &f" + qty + "× " + prettyItem(o.template)
+            + " &ato Order #" + o.id + "! Collect in &e/order&a.");
+        if (o.getRemaining() <= 0) {
+            addNotice(o.ownerUuid, "&6&lOrder #" + o.id + " FILLED! &aCollect all items in &e/order&a.");
+        }
+        saveOrders();
+        return net;
+    }
+
+    // -------------------- Small Utilities --------------------
+
+    private int countOpenOrders(UUID owner) {
+        int c = 0;
+        for (BuyOrder o : orders.values()) {
+            if (o.ownerUuid.equals(owner)) c++;
+        }
+        return c;
+    }
+
+    private int countMatchingInInventory(Player p, BuyOrder o, boolean checkShulkers) {
+        int total = 0;
+        for (int s = 0; s < 36; s++) {
+            ItemStack it = p.getInventory().getItem(s);
+            if (it == null || it.getType() == Material.AIR) continue;
+            if (matchesOrderTemplate(o, it)) {
+                total += it.getAmount();
+            } else if (checkShulkers && it.getType().name().endsWith("SHULKER_BOX")
+                && it.getItemMeta() instanceof BlockStateMeta bsm
+                && bsm.getBlockState() instanceof ShulkerBox box) {
+                for (ItemStack bit : box.getInventory().getContents()) {
+                    if (bit != null && matchesOrderTemplate(o, bit)) total += bit.getAmount();
+                }
+            }
+        }
+        return total;
+    }
+
+    private boolean hasExactMeta(ItemStack item) {
+        if (!item.hasItemMeta()) return false;
+        ItemMeta m = item.getItemMeta();
+        if (m == null) return false;
+        return m.hasDisplayName() || m.hasCustomModelData() || m.hasEnchants()
+            || !m.getPersistentDataContainer().isEmpty() || m instanceof EnchantmentStorageMeta;
+    }
+
+    private ItemStack uiBtn(Material mat, String name, List<String> loreLines) {
+        ItemStack it = new ItemStack(mat, 1);
+        ItemMeta m = it.getItemMeta();
+        if (m != null) {
+            m.setDisplayName(color(name));
+            if (loreLines != null && !loreLines.isEmpty()) {
+                List<String> lore = new ArrayList<>();
+                for (String l : loreLines) lore.add(color(l));
+                m.setLore(lore);
+            }
+            m.getPersistentDataContainer().set(orderUiKey, PersistentDataType.BYTE, (byte) 1);
+            it.setItemMeta(m);
+        }
+        return it;
+    }
+
+    private boolean isOrderUi(ItemStack it) {
+        if (it == null || !it.hasItemMeta()) return false;
+        return it.getItemMeta().getPersistentDataContainer().has(orderUiKey, PersistentDataType.BYTE);
+    }
+
+    private static String prettyItem(ItemStack item) {
+        if (item == null) return "Item";
+        ItemMeta m = item.getItemMeta();
+        if (m != null && m.hasDisplayName()) return ChatColor.stripColor(m.getDisplayName());
+        if (m instanceof EnchantmentStorageMeta esm && !esm.getStoredEnchants().isEmpty()) {
+            Map.Entry<Enchantment, Integer> first = esm.getStoredEnchants().entrySet().iterator().next();
+            String ename = first.getKey().getName().replace('_', ' ');
+            return "Book: " + capitalizeWords(ename) + " " + first.getValue();
+        }
+        return prettyMaterialName(item.getType());
+    }
+
+    private static String prettyMaterialName(Material mat) {
+        return capitalizeWords(mat.name().replace('_', ' '));
+    }
+
+    private static String capitalizeWords(String s) {
+        String[] parts = s.toLowerCase(Locale.ROOT).split(" ");
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (part.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+        }
+        return sb.toString();
+    }
+
+    private static String formatRemainingTime(long expiresAtMs) {
+        long diff = Math.max(0L, expiresAtMs - System.currentTimeMillis());
+        long mins = diff / 60_000L;
+        if (mins < 60) return mins + "m";
+        long hrs = mins / 60;
+        if (hrs < 48) return hrs + "h";
+        return (hrs / 24) + "d";
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static String formatPlain(double v) {
+        if (Math.abs(v - Math.rint(v)) < 0.005) return String.valueOf((long) Math.rint(v));
+        return String.format(Locale.US, "%.1f", v);
+    }
+
+    private static double parsePrice(String raw) {
+        if (raw == null) return -1.0;
+        String s = raw.trim().toLowerCase(Locale.ROOT).replace(",", "").replace("$", "").replace("\u26C3", "");
+        double mult = 1.0;
+        if (s.endsWith("k")) { mult = 1_000.0; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("m")) { mult = 1_000_000.0; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("b")) { mult = 1_000_000_000.0; s = s.substring(0, s.length() - 1); }
+        try {
+            double v = Double.parseDouble(s) * mult;
+            return Double.isFinite(v) && v > 0 ? round2(v) : -1.0;
+        } catch (NumberFormatException e) {
+            return -1.0;
+        }
+    }
+
+    private static String color(String s) {
+        return ChatColor.translateAlternateColorCodes('&', s == null ? "" : s);
+    }
+
+    private static List<String> filterPrefix(List<String> options, String prefix) {
+        String p = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        List<String> out = new ArrayList<>();
+        for (String o : options) {
+            if (o.toLowerCase(Locale.ROOT).startsWith(p)) out.add(o);
+        }
+        return out;
+    }
+
+    // -------------------- Inner Data & Holder Types --------------------
+
+    private enum BoardSort {
+        HIGHEST_PRICE("Highest Price"),
+        NEWEST("Newest"),
+        MOST_NEEDED("Most Needed"),
+        ENDING_SOON("Ending Soon");
+
+        final String label;
+        BoardSort(String label) { this.label = label; }
+        BoardSort next() {
+            BoardSort[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
+        }
+    }
+
+    private static final class BoardState {
+        int page = 0;
+        BoardSort sort = BoardSort.HIGHEST_PRICE;
+        boolean deliverableOnly = false;
+        String search = "";
+        String ownerFilter = "";
+    }
+
+    private static final class SuggestedPrice {
+        final double price;
+        final String source;
+        final double shopSellUnit;
+        SuggestedPrice(double price, String source, double shopSellUnit) {
+            this.price = price;
+            this.source = source;
+            this.shopSellUnit = shopSellUnit;
+        }
+    }
+
+    private static final class BuyOrder {
+        long id;
+        String legacyId;
+        UUID ownerUuid;
+        String ownerName;
+        String materialName;
+        boolean exactMatch;
+        ItemStack template;
+        int amount;
+        int delivered;
+        int collected;
+        double unitPrice;
+        double escrow;
+        long createdAt;
+        long expiresAt;
+        final List<ItemStack> pendingItems = new ArrayList<>();
+
+        int getRemaining() { return Math.max(0, amount - delivered); }
+        int getPendingCount() {
+            int t = 0;
+            for (ItemStack it : pendingItems) t += it.getAmount();
+            return t;
+        }
+    }
+
+    private static final class SellPlanEntry {
+        final BuyOrder order;
+        final int qty;
+        SellPlanEntry(BuyOrder order, int qty) { this.order = order; this.qty = qty; }
+    }
+
+    private static final class OrdersBoardHolder implements InventoryHolder {
+        final BoardState state;
+        final Map<Integer, Long> slotToOrderId = new HashMap<>();
+        Inventory inv;
+        OrdersBoardHolder(BoardState state) { this.state = state; }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class MyOrdersHolder implements InventoryHolder {
+        final int page;
+        final Map<Integer, Long> slotToOrderId = new HashMap<>();
+        Inventory inv;
+        MyOrdersHolder(int page) { this.page = page; }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class OrderCatalogHolder implements InventoryHolder {
+        final int page;
+        final String search;
+        final Map<Integer, Material> slotToMat = new HashMap<>();
+        Inventory inv;
+        OrderCatalogHolder(int page, String search) { this.page = page; this.search = search; }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class OrderCreateHolder implements InventoryHolder {
+        final ItemStack template;
+        final boolean exactMatch;
+        int amount;
+        double unitPrice;
+        int durationDays;
+        final Long editOrderId;
+        Inventory inv;
+        OrderCreateHolder(ItemStack template, boolean exactMatch, int amount, double unitPrice, int durationDays, Long editOrderId) {
+            this.template = template;
+            this.exactMatch = exactMatch;
+            this.amount = amount;
+            this.unitPrice = unitPrice;
+            this.durationDays = durationDays;
+            this.editOrderId = editOrderId;
+        }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class OrderDeliverHolder implements InventoryHolder {
+        final long orderId;
+        boolean consumed = false;
+        Inventory inv;
+        OrderDeliverHolder(long orderId) { this.orderId = orderId; }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private static final class OrderSellConfirmHolder implements InventoryHolder {
+        final boolean sellAll;
+        final List<SellPlanEntry> plan;
+        final double netPayout;
+        boolean consumed = false;
+        Inventory inv;
+        OrderSellConfirmHolder(boolean sellAll, List<SellPlanEntry> plan, double netPayout) {
+            this.sellAll = sellAll;
+            this.plan = plan;
+            this.netPayout = netPayout;
+        }
+        @Override public Inventory getInventory() { return inv; }
+    }
+
+    private enum ChatType { BOARD_SEARCH, CATALOG_SEARCH, CUSTOM_PRICE, CUSTOM_AMOUNT }
+
+    private static final class PendingChatInput {
+        final ChatType type;
+        final BoardState boardState;
+        final OrderCreateHolder createHolder;
+        private PendingChatInput(ChatType type, BoardState boardState, OrderCreateHolder createHolder) {
+            this.type = type;
+            this.boardState = boardState;
+            this.createHolder = createHolder;
+        }
+        static PendingChatInput forBoardSearch(BoardState st) { return new PendingChatInput(ChatType.BOARD_SEARCH, st, null); }
+        static PendingChatInput forCatalogSearch() { return new PendingChatInput(ChatType.CATALOG_SEARCH, null, null); }
+        static PendingChatInput forCustomPrice(OrderCreateHolder ch) { return new PendingChatInput(ChatType.CUSTOM_PRICE, null, ch); }
+        static PendingChatInput forCustomAmount(OrderCreateHolder ch) { return new PendingChatInput(ChatType.CUSTOM_AMOUNT, null, ch); }
+    }
+}

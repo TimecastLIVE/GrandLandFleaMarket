@@ -1,5 +1,5 @@
 name: GrandLandFleaMarket
-version: 1.8.9
+version: 1.9.0
 main: com.grandland.fleamarket.GrandLandFleaMarketPlugin
 api-version: '1.21'
 depend:
@@ -7,13 +7,25 @@ depend:
 softdepend:
   - GriefDefender
   - EconomyShopGUI
-description: Tarkov-style persistent property-backed Player Flea Market with search, category filters, unit-price sorting, and Trader Rep slot scaling
+description: Tarkov-style persistent property-backed Player Flea Market & Buy Orders with auto-pricing (+10% above /vendor sell)
 author: GrandLand
 commands:
   flea:
     description: Open and trade on the Grand Land Player Flea Market
     usage: /flea [sell [price]|search <term>|seller <player>|my|pickup|rep|reload]
     aliases: [fm, fmarket, fleamarket]
+  orders:
+    description: Browse and deliver to player Buy Orders
+    usage: /orders [sell [all]|search <term>|deliverable|view <player>|price|help]
+    aliases: [buyorders]
+  order:
+    description: Create and manage your own Buy Orders (auto-priced at /vendor sell +10%)
+    usage: /order [new|create <item|hand> <amount> [price]|collect|cancel <id>|my]
+    aliases: [buyorder]
+  orderadmin:
+    description: Admin management for Buy Orders
+    usage: /orderadmin <reload|cancel <id>|list>
+    permission: grandlandfleamarket.admin
 permissions:
   grandlandfleamarket.use:
     description: Browse, search, and buy on the Flea Market
@@ -21,6 +33,9 @@ permissions:
   grandlandfleamarket.sell:
     description: List items on the Flea Market (requires active property if enabled)
     default: true
+  grandlandfleamarket.orders:
+    description: Create, browse, and deliver to Buy Orders
+    default: true
   grandlandfleamarket.admin:
-    description: Manage/remove any listing and reload config
+    description: Manage/remove any listing or order and reload config
     default: op

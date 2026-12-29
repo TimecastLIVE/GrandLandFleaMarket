@@ -64,6 +64,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private static final int PAGE_SIZE = 45;
 
     private Economy economy;
+    private OrdersManager ordersManager;
     private NamespacedKey uiButtonKey;
     private NamespacedKey fleshToLeatherKey;
     private File listingsFile;
@@ -153,6 +154,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             getCommand("flea").setTabCompleter(this);
         }
 
+        this.ordersManager = new OrdersManager(this);
+        this.ordersManager.enable();
+        for (String cmdName : new String[]{"orders", "order", "orderadmin"}) {
+            if (getCommand(cmdName) != null) {
+                getCommand(cmdName).setExecutor(ordersManager);
+                getCommand(cmdName).setTabCompleter(ordersManager);
+            }
+        }
+
         // Run stale/overpriced & foreclosure maintenance 15s after startup, then every 30 minutes
         Bukkit.getScheduler().runTaskTimer(this, this::runMaintenanceSweep, 300L, 36_000L);
 
@@ -210,6 +220,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
         pendingSetPrices.clear();
         pendingListingEdits.clear();
+        if (ordersManager != null) ordersManager.disable();
         saveData();
     }
 
@@ -419,6 +430,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 return true;
             }
             loadSettings();
+            if (ordersManager != null) ordersManager.reload();
             sender.sendMessage(color("&8[&6Flea Market&8] &aReloaded config.yml (require-property=" + requireProperty + ")."));
             return true;
         }
@@ -4233,5 +4245,41 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.MONITOR)
     public void onVendorQuitCleanup(PlayerQuitEvent event) {
         vendorFleaLinks.remove(event.getPlayer().getUniqueId());
+    }
+
+    // -------------------- Package-private helpers for OrdersManager --------------------
+
+    Economy getEconomyPublic() {
+        return economy;
+    }
+
+    double getShopSellUnitPublic(OfflinePlayer p, ItemStack sample) {
+        return getShopUnitSellPrice(p, sample);
+    }
+
+    double findLowestFleaUnitPricePublic(ItemStack sample) {
+        if (sample == null || sample.getType() == Material.AIR) return -1.0;
+        String sig = itemSignature(sample);
+        double best = Double.MAX_VALUE;
+        for (Listing l : listings.values()) {
+            if (l.isBundle()) continue;
+            if (requireProperty && !hasActiveProperty(l.seller)) continue;
+            if (!sig.equals(itemSignature(l.item))) continue;
+            double unit = round2(l.price / Math.max(1, l.item.getAmount()));
+            if (unit > 0.0 && unit < best) best = unit;
+        }
+        return best == Double.MAX_VALUE ? -1.0 : best;
+    }
+
+    String fmtMoneyPublic(double amount) {
+        return formatMoney(amount);
+    }
+
+    void openMarketGuiPublic(Player p) {
+        openMarketGui(p, new GuiState());
+    }
+
+    void returnItemSafelyPublic(Player p, ItemStack item) {
+        returnItemSafely(p, item);
     }
 }

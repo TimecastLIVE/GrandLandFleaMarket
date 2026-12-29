@@ -15,15 +15,18 @@ const libs = fs.readdirSync(libsDir)
   .filter((f) => f.endsWith('.jar'))
   .map((f) => path.join(libsDir, f))
   .join(path.delimiter);
-const srcFile = path.join(__dirname, 'src', 'java', 'com', 'grandland', 'fleamarket', 'GrandLandFleaMarketPlugin.java');
+const srcDir = path.join(__dirname, 'src', 'java', 'com', 'grandland', 'fleamarket');
+const srcFiles = fs.readdirSync(srcDir)
+  .filter((f) => f.endsWith('.java'))
+  .map((f) => path.join(srcDir, f));
 
-console.log('Compiling GrandLandFleaMarketPlugin.java...');
+console.log('Compiling', srcFiles.map((f) => path.basename(f)).join(', '), '...');
 execFileSync('javac', [
   '--release', '17',
   '-encoding', 'UTF-8',
   '-cp', libs,
   '-d', buildDir,
-  srcFile,
+  ...srcFiles,
 ], { stdio: 'inherit' });
 
 for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
@@ -33,7 +36,7 @@ for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
   );
 }
 
-const outJar = path.join(distDir, 'GrandLandFleaMarket-1.8.9.jar');
+const outJar = path.join(distDir, 'GrandLandFleaMarket-1.9.0.jar');
 console.log('Packaging', outJar);
 execFileSync('jar', ['cf', outJar, '-C', buildDir, '.'], { stdio: 'inherit' });
 console.log('Built:', outJar, `(${fs.statSync(outJar).size} bytes)`);

@@ -108,3 +108,22 @@ auto-price:
     PROJECTILE_PROTECTION: 450
     BANE_OF_ARTHROPODS: 250
     DEFAULT: 500
+
+# =====================================================================
+# Integrated Buy Orders (/orders, /order)
+# Automatically defaults new buy orders to +10% above live /vendor sell!
+# =====================================================================
+orders:
+  enabled: true
+  # Default markup above live EconomyShopGUI /vendor sell price (10.0 = +10%)
+  default-markup-percent: 10.0
+  min-price: 0.01
+  max-price: 100000000.0
+  max-amount: 100000
+  max-open-orders: 50
+  default-duration-days: 30
+  # 0.0 = 0% tax on Buy Order deliveries
+  seller-tax-percent: 0.0
+  broadcast-new-orders: true
+  broadcast-cooldown-seconds: 30
+  unpack-shulker-boxes: true
