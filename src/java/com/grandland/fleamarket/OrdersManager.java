@@ -483,8 +483,21 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             if (!o.pendingItems.isEmpty()) {
                 orphanPickup.computeIfAbsent(o.ownerUuid, k -> new ArrayList<>()).addAll(o.pendingItems);
             }
-            addNotice(o.ownerUuid, "&7Order #" + o.id + " (" + prettyItem(o.template)
-                + ") expired. Refunded &a" + plugin.fmtMoneyPublic(o.escrow) + "&7.");
+            boolean reported = plugin.recordActivityReport(
+                o.ownerUuid, o.ownerName, "order", "expired", "Buy Orders",
+                prettyItem(o.template), o.getRemaining(), o.escrow, o.escrow, 0.0,
+                "Order #" + o.id + " expired (escrow refunded)"
+            );
+            if (!reported) {
+                addNotice(o.ownerUuid, "&7Order #" + o.id + " (" + prettyItem(o.template)
+                    + ") expired. Refunded &a" + plugin.fmtMoneyPublic(o.escrow) + "&7.");
+            } else {
+                Player online = Bukkit.getPlayer(o.ownerUuid);
+                if (online != null && online.isOnline()) {
+                    online.sendMessage(color("&8[&aOrders&8] &7Order #" + o.id + " (" + prettyItem(o.template)
+                        + ") expired. Refunded &a" + plugin.fmtMoneyPublic(o.escrow) + "&7."));
+                }
+            }
         }
         saveOrders();
     }
@@ -2529,10 +2542,31 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             plugin.getDemandTrackerPublic().recordOrderDelivery(o.template, qty, gross);
         }
 
-        addNotice(o.ownerUuid, "&f" + seller.getName() + " &adelivered &f" + qty + "× " + prettyItem(o.template)
-            + " &ato Order #" + o.id + "! Collect in &e/order&a.");
+        boolean reported = plugin.recordActivityReport(
+            o.ownerUuid, o.ownerName, "order", "delivery", seller.getName(),
+            prettyItem(o.template), qty, -gross, gross, 0.0,
+            "Order #" + o.id + " (" + o.delivered + "/" + o.amount + " delivered)"
+        );
         if (o.getRemaining() <= 0) {
-            addNotice(o.ownerUuid, "&6&lOrder #" + o.id + " FILLED! &aCollect all items in &e/order&a.");
+            plugin.recordActivityReport(
+                o.ownerUuid, o.ownerName, "order", "completed", seller.getName(),
+                prettyItem(o.template), o.amount, 0.0, 0.0, 0.0,
+                "Order #" + o.id + " 100% filled — collect in /order"
+            );
+        }
+        Player onlineOwner = Bukkit.getPlayer(o.ownerUuid);
+        if (onlineOwner != null && onlineOwner.isOnline()) {
+            onlineOwner.sendMessage(color("&8[&aOrders&8] &f" + seller.getName() + " &adelivered &f" + qty + "× "
+                + prettyItem(o.template) + " &ato Order #" + o.id + "! Collect in &e/order&a."));
+            if (o.getRemaining() <= 0) {
+                onlineOwner.sendMessage(color("&8[&aOrders&8] &6&lOrder #" + o.id + " FILLED! &aCollect all items in &e/order&a."));
+            }
+        } else if (!reported) {
+            addNotice(o.ownerUuid, "&f" + seller.getName() + " &adelivered &f" + qty + "× " + prettyItem(o.template)
+                + " &ato Order #" + o.id + "! Collect in &e/order&a.");
+            if (o.getRemaining() <= 0) {
+                addNotice(o.ownerUuid, "&6&lOrder #" + o.id + " FILLED! &aCollect all items in &e/order&a.");
+            }
         }
         saveOrders();
         return net;

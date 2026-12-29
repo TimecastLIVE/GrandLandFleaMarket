@@ -1588,6 +1588,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         // Pay each seller their exact FIFO share & update/remove listings
         Map<UUID, Double> sellerPayouts = new LinkedHashMap<>();
+        Map<UUID, Double> sellerGross = new LinkedHashMap<>();
         Map<UUID, Integer> sellerItemsSold = new LinkedHashMap<>();
         for (int i = 0; i < sliceListings.size(); i++) {
             Listing l = sliceListings.get(i);
@@ -1615,6 +1616,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
 
             sellerPayouts.merge(l.seller, sellerGets, (a, b) -> round2(a + b));
+            sellerGross.merge(l.seller, charge, (a, b) -> round2(a + b));
             sellerItemsSold.merge(l.seller, take, Integer::sum);
         }
 
@@ -1629,18 +1631,28 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         // Notify each seller (or record offline earnings)
+        boolean firItem = isFoundInRaid(template);
+        String itemLabel = friendlyItemName(template);
         for (Map.Entry<UUID, Double> e : sellerPayouts.entrySet()) {
             UUID sid = e.getKey();
             double earned = e.getValue();
+            double gross = sellerGross.getOrDefault(sid, earned);
+            double taxPaid = Math.max(0.0, round2(gross - earned));
             int qtySold = sellerItemsSold.getOrDefault(sid, 0);
+            OfflinePlayer sellerOp = Bukkit.getOfflinePlayer(sid);
+            boolean reported = recordActivityReport(
+                sid, sellerOp.getName(), "flea", "sale", p.getName(),
+                itemLabel, qtySold, earned, gross, taxPaid,
+                firItem ? "0% FiR Tax" : ""
+            );
             Player onlineSeller = Bukkit.getPlayer(sid);
             if (onlineSeller != null && onlineSeller.isOnline()) {
-                String firNote = isFoundInRaid(template) ? " &a(0% FiR Tax!)" : "";
+                String firNote = firItem ? " &a(0% FiR Tax!)" : "";
                 onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought &e"
-                    + String.format(Locale.US, "%,d", qtySold) + "x " + friendlyItemName(template)
+                    + String.format(Locale.US, "%,d", qtySold) + "x " + itemLabel
                     + " &afrom your listings for &e+" + formatMoney(earned) + firNote + "&a!"));
                 onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
-            } else {
+            } else if (!reported) {
                 TraderProfile prof = getProfile(sid);
                 prof.offlineEarned = round2(prof.offlineEarned + earned);
                 prof.offlineSales++;
@@ -3116,8 +3128,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Listing l = listings.remove(id);
             if (l == null) continue;
             pickupBoxes.computeIfAbsent(l.seller, k -> new ArrayList<>()).add(l.item.clone());
-            TraderProfile prof = getProfile(l.seller);
-            prof.offlineOverpricedReturned++;
+            OfflinePlayer sellerOp = Bukkit.getOfflinePlayer(l.seller);
+            boolean reported = recordActivityReport(
+                l.seller, sellerOp.getName(), "flea", "returned", "Flea Market",
+                friendlyItemName(l.item), l.item.getAmount(), 0.0, 0.0, 0.0,
+                "Overpriced listing returned to /flea pickup"
+            );
+            if (!reported) {
+                TraderProfile prof = getProfile(l.seller);
+                prof.offlineOverpricedReturned++;
+            }
             dirty = true;
         }
 
@@ -3159,8 +3179,15 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                             if (payout > 0.0) {
                                 EconomyResponse dep = economy.depositPlayer(offlineSeller, payout);
                                 if (dep.transactionSuccess()) {
-                                    prof.offlineLiquidated = round2(prof.offlineLiquidated + payout);
-                                    prof.offlineLiquidatedCount++;
+                                    boolean reported = recordActivityReport(
+                                        sellerId, offlineSeller.getName(), "flea", "liquidated", "Flea Market",
+                                        friendlyItemName(l.item), l.item.getAmount(), payout, payout, 0.0,
+                                        "Foreclosure liquidation (no active land claim)"
+                                    );
+                                    if (!reported) {
+                                        prof.offlineLiquidated = round2(prof.offlineLiquidated + payout);
+                                        prof.offlineLiquidatedCount++;
+                                    }
                                     dirty = true;
                                     continue;
                                 }
@@ -4136,11 +4163,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
             Player onlineSeller = Bukkit.getPlayer(l.seller);
             String title = l.bundleTitle != null && !l.bundleTitle.isEmpty() ? l.bundleTitle : "Item Set";
+            double taxPaid = Math.max(0.0, round2(l.price - sellerGets));
+            OfflinePlayer sellerOp = Bukkit.getOfflinePlayer(l.seller);
+            boolean reported = recordActivityReport(
+                l.seller, sellerOp.getName(), "flea", "sale", p.getName(),
+                title + " (Bundle)", l.bundleItems.size(), sellerGets, l.price, taxPaid,
+                allFir ? "Atomic Set · 0% FiR Tax" : "Atomic Set"
+            );
             if (onlineSeller != null && onlineSeller.isOnline()) {
                 onlineSeller.sendMessage(color("&8[&6Flea Market&8] &e" + p.getName() + " &abought your set &d"
                     + title + " &afor &e+" + formatMoney(sellerGets) + (allFir ? " &a(0% FiR Tax!)" : "") + "&a!"));
                 onlineSeller.playSound(onlineSeller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
-            } else {
+            } else if (!reported) {
                 prof.offlineEarned = round2(prof.offlineEarned + sellerGets);
                 prof.offlineSales++;
             }
@@ -4150,6 +4184,28 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             p.sendMessage(color("&8[&6Flea Market&8] &aBought set &d" + title + " &8(" + l.bundleItems.size()
                 + " items) &afor &e" + formatMoney(l.price) + "&a!"));
             Bukkit.getScheduler().runTask(this, () -> openMarketGui(p, holder.returnState));
+        }
+    }
+
+    boolean recordActivityReport(
+        UUID playerUuid, String playerName, String source, String action,
+        String actorName, String itemName, int quantity, double amountDelta,
+        double grossAmount, double taxAmount, String details
+    ) {
+        try {
+            org.bukkit.plugin.Plugin p = Bukkit.getPluginManager().getPlugin("GrandLandReports");
+            if (p == null || !p.isEnabled()) return false;
+            java.lang.reflect.Method m = p.getClass().getMethod(
+                "record",
+                UUID.class, String.class, String.class, String.class,
+                String.class, String.class, int.class, double.class,
+                double.class, double.class, String.class
+            );
+            Object res = m.invoke(null, playerUuid, playerName, source, action,
+                actorName, itemName, quantity, amountDelta, grossAmount, taxAmount, details);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
