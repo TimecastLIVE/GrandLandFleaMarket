@@ -1032,7 +1032,11 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     // -------------------- GUI 4: Create / Edit Order (Auto-Priced +10%) --------------------
 
     public void openCreateOrderGui(Player p, ItemStack template, boolean exact, int amount, double unitPrice, int durationDays, Long editOrderId) {
-        OrderCreateHolder h = new OrderCreateHolder(template.clone(), exact, amount, clampPrice(unitPrice), durationDays, editOrderId);
+        openCreateOrderGui(p, template, exact, amount, unitPrice, durationDays, editOrderId, false);
+    }
+
+    public void openCreateOrderGui(Player p, ItemStack template, boolean exact, int amount, double unitPrice, int durationDays, Long editOrderId, boolean confirmArmed) {
+        OrderCreateHolder h = new OrderCreateHolder(template.clone(), exact, amount, clampPrice(unitPrice), durationDays, editOrderId, confirmArmed);
         String title = color(editOrderId != null ? "&8Adjust Order #" + editOrderId + " Price" : "&8New Buy Order");
         Inventory inv = Bukkit.createInventory(h, 54, title);
         h.inv = inv;
@@ -1046,8 +1050,44 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         double bestOpen = getBestOpenOrderPrice(template, editOrderId);
         SuggestedPrice sug = computeSuggestedBuyPrice(p, template);
 
-        // Slot 4: Item preview
-        inv.setItem(4, template.clone());
+        double totalCost;
+        String confirmSub;
+        if (editOrderId != null) {
+            BuyOrder existing = orders.get(editOrderId);
+            int rem = existing != null ? existing.getRemaining() : 0;
+            double newEscrow = round2(rem * h.unitPrice);
+            double oldEscrow = existing != null ? existing.escrow : 0.0;
+            totalCost = round2(newEscrow - oldEscrow);
+            confirmSub = totalCost > 0
+                ? "&7Additional Charge: &6" + plugin.fmtMoneyPublic(totalCost)
+                : totalCost < 0 ? "&7Refund to You: &a" + plugin.fmtMoneyPublic(-totalCost) : "&7No balance change";
+        } else {
+            totalCost = round2(h.amount * h.unitPrice);
+            confirmSub = "&7Total Escrow: &6&l" + plugin.fmtMoneyPublic(totalCost);
+        }
+        double bal = plugin.getEconomyPublic().getBalance(p);
+        String taxLine = sellerTaxPercent > 0.0
+            ? "&7Seller Tax: &e" + formatPlain(sellerTaxPercent) + "%"
+            : "&7Seller Tax: &a0% (Free!)";
+
+        // Slot 4: Item preview WITH inline summary so player never has to look down
+        ItemStack preview = template.clone();
+        ItemMeta pm = preview.getItemMeta();
+        if (pm != null) {
+            List<String> plore = pm.hasLore() && pm.getLore() != null
+                ? new ArrayList<>(pm.getLore()) : new ArrayList<>();
+            plore.add(color("&8&m------------------------"));
+            if (editOrderId == null) {
+                plore.add(color("&7Amount: &f" + h.amount + "× " + prettyItem(template)));
+            } else {
+                plore.add(color("&7Editing Order: &f#" + editOrderId));
+            }
+            plore.add(color("&7Unit Price: &a&l" + plugin.fmtMoneyPublic(h.unitPrice) + "&7/ea"));
+            plore.add(color(confirmSub));
+            pm.setLore(plore);
+            preview.setItemMeta(pm);
+        }
+        inv.setItem(4, preview);
 
         // Slot 13: Live Price Insight
         List<String> insightLore = new ArrayList<>();
@@ -1080,7 +1120,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         inv.setItem(19, uiBtn(Material.RED_STAINED_GLASS_PANE, "&c-10%", Collections.singletonList("&7Lower unit price by 10%")));
         inv.setItem(20, uiBtn(Material.ORANGE_STAINED_GLASS_PANE, "&c-5%", Collections.singletonList("&7Lower unit price by 5%")));
         inv.setItem(21, uiBtn(Material.GOLD_INGOT, "&a&lPrice Each: &f" + plugin.fmtMoneyPublic(h.unitPrice),
-            Arrays.asList("&7Auto-default: &a" + plugin.fmtMoneyPublic(sug.price) + " &8(" + sug.source + ")",
+            Arrays.asList(
+                confirmSub,
+                "&7Auto-default: &a" + plugin.fmtMoneyPublic(sug.price) + " &8(" + sug.source + ")",
                 "&eClick to type custom price (e.g. 2.5k)")));
         inv.setItem(22, uiBtn(Material.LIME_STAINED_GLASS_PANE, "&a+5%", Collections.singletonList("&7Raise unit price by 5%")));
         inv.setItem(23, uiBtn(Material.GREEN_STAINED_GLASS_PANE, "&a+10%", Collections.singletonList("&7Raise unit price by 10%")));
@@ -1096,7 +1138,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             inv.setItem(28, uiBtn(Material.RED_CONCRETE, "&c-64", Collections.emptyList()));
             inv.setItem(29, uiBtn(Material.ORANGE_CONCRETE, "&c-16", Collections.emptyList()));
             inv.setItem(31, uiBtn(Material.CHEST, "&b&lAmount: &f" + h.amount,
-                Collections.singletonList("&eClick to type exact amount in chat")));
+                Arrays.asList(
+                    "&7Total Cost: &6&l" + plugin.fmtMoneyPublic(totalCost),
+                    "&eClick to type exact amount in chat")));
             inv.setItem(33, uiBtn(Material.LIME_CONCRETE, "&a+16", Collections.emptyList()));
             inv.setItem(34, uiBtn(Material.GREEN_CONCRETE, "&a+64", Collections.emptyList()));
             inv.setItem(30, uiBtn(Material.CLOCK, "&eDuration: &f" + h.durationDays + " days",
@@ -1104,33 +1148,32 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             inv.setItem(32, uiBtn(Material.EMERALD_ORE, "&a+256", Collections.emptyList()));
         }
 
-        // Bottom Confirm / Cancel row
-        double totalCost;
-        String confirmSub;
-        if (editOrderId != null) {
-            BuyOrder existing = orders.get(editOrderId);
-            int rem = existing != null ? existing.getRemaining() : 0;
-            double newEscrow = round2(rem * h.unitPrice);
-            double oldEscrow = existing != null ? existing.escrow : 0.0;
-            totalCost = round2(newEscrow - oldEscrow);
-            confirmSub = totalCost > 0
-                ? "&7Additional Charge: &6" + plugin.fmtMoneyPublic(totalCost)
-                : totalCost < 0 ? "&7Refund to You: &a" + plugin.fmtMoneyPublic(-totalCost) : "&7No balance change";
-        } else {
-            totalCost = round2(h.amount * h.unitPrice);
-            confirmSub = "&7Escrow Held Now: &6" + plugin.fmtMoneyPublic(totalCost);
-        }
-        double bal = plugin.getEconomyPublic().getBalance(p);
+        // Bottom Confirm / Cancel row (2-step click-to-confirm)
+        double balAfter = round2(bal - Math.max(0.0, totalCost));
         inv.setItem(45, uiBtn(Material.OAK_DOOR, "&c← Cancel", Collections.emptyList()));
-        inv.setItem(49, uiBtn(Material.LIME_CONCRETE,
-            editOrderId != null ? "&a&lSave Price Change" : "&a&lCreate Buy Order",
-            Arrays.asList(
-                "&f" + (editOrderId != null ? "Update Order #" + editOrderId : h.amount + "× " + prettyItem(template))
-                    + " &7@ &a" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
-                confirmSub,
-                "&7Your Balance: &f" + plugin.fmtMoneyPublic(bal),
-                "&7Tax: &a0% (Free!)"
-            )));
+        if (confirmArmed) {
+            inv.setItem(49, uiBtn(Material.GOLD_BLOCK,
+                "&e&l⚠ Click Again to Confirm",
+                Arrays.asList(
+                    "&f" + (editOrderId != null ? "Update Order #" + editOrderId : h.amount + "× " + prettyItem(template))
+                        + " &7@ &a" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
+                    confirmSub,
+                    "&7Balance After: &f" + plugin.fmtMoneyPublic(Math.max(0.0, balAfter)),
+                    taxLine,
+                    "&8(Adjusting price/amount resets this)"
+                )));
+        } else {
+            inv.setItem(49, uiBtn(Material.LIME_CONCRETE,
+                editOrderId != null ? "&a&lSave Price Change" : "&a&lCreate Buy Order",
+                Arrays.asList(
+                    "&f" + (editOrderId != null ? "Update Order #" + editOrderId : h.amount + "× " + prettyItem(template))
+                        + " &7@ &a" + plugin.fmtMoneyPublic(h.unitPrice) + "/ea",
+                    confirmSub,
+                    "&7Your Balance: &f" + plugin.fmtMoneyPublic(bal),
+                    taxLine,
+                    "&eClick to verify & confirm"
+                )));
+        }
 
         p.openInventory(inv);
     }
@@ -1150,7 +1193,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             Collections.singletonList("&7Moves matching items (unpacks shulkers!)")));
         inv.setItem(49, uiBtn(Material.LIME_CONCRETE, "&a&lConfirm Delivery",
             Arrays.asList(
-                "&7Pays &a" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea (0% tax)",
+                "&7Pays &a" + plugin.fmtMoneyPublic(o.unitPrice) + "&7/ea ("
+                    + (sellerTaxPercent > 0.0 ? formatPlain(sellerTaxPercent) + "% tax" : "0% tax") + ")",
                 "&7Order needs up to &e" + o.getRemaining() + "x " + prettyItem(o.template),
                 "&7Extra items are safely returned")));
         ItemStack preview = o.template.clone();
@@ -1251,25 +1295,27 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             event.setCancelled(true);
             int slot = event.getRawSlot();
             if (slot < 0 || slot >= 54) return;
-            if (slot == 45 && bh.state.page > 0) { bh.state.page--; openBoardGui(p, bh.state); return; }
-            if (slot == 46) { bh.state.sort = bh.state.sort.next(); bh.state.page = 0; openBoardGui(p, bh.state); return; }
-            if (slot == 47) { bh.state.deliverableOnly = !bh.state.deliverableOnly; bh.state.page = 0; openBoardGui(p, bh.state); return; }
+            if (slot == 45 && bh.state.page > 0) { playDown(p); bh.state.page--; openBoardGui(p, bh.state); return; }
+            if (slot == 46) { playClick(p); bh.state.sort = bh.state.sort.next(); bh.state.page = 0; openBoardGui(p, bh.state); return; }
+            if (slot == 47) { playClick(p); bh.state.deliverableOnly = !bh.state.deliverableOnly; bh.state.page = 0; openBoardGui(p, bh.state); return; }
             if (slot == 48) {
+                playClick(p);
                 if (event.getClick() == ClickType.RIGHT) { bh.state.search = ""; bh.state.page = 0; openBoardGui(p, bh.state); return; }
                 pendingChat.put(p.getUniqueId(), PendingChatInput.forBoardSearch(bh.state));
                 p.closeInventory();
                 p.sendMessage(color("&8[&aOrders&8] &eType item or buyer name to search (or &ccancel&e):"));
                 return;
             }
-            if (slot == 49) { openSellConfirmGui(p, true); return; }
-            if (slot == 50) { openMyOrdersGui(p, 0); return; }
-            if (slot == 51) { plugin.openMarketGuiPublic(p); return; }
-            if (slot == 52) { openBoardGui(p, bh.state); return; }
-            if (slot == 53) { bh.state.page++; openBoardGui(p, bh.state); return; }
+            if (slot == 49) { playClick(p); openSellConfirmGui(p, true); return; }
+            if (slot == 50) { playClick(p); openMyOrdersGui(p, 0); return; }
+            if (slot == 51) { playClick(p); plugin.openMarketGuiPublic(p); return; }
+            if (slot == 52) { playClick(p); openBoardGui(p, bh.state); return; }
+            if (slot == 53) { playUp(p); bh.state.page++; openBoardGui(p, bh.state); return; }
             Long orderId = bh.slotToOrderId.get(slot);
             if (orderId != null) {
                 BuyOrder o = orders.get(orderId);
-                if (o == null || o.getRemaining() <= 0) { openBoardGui(p, bh.state); return; }
+                if (o == null || o.getRemaining() <= 0) { playError(p); openBoardGui(p, bh.state); return; }
+                playClick(p);
                 if (o.ownerUuid.equals(p.getUniqueId())) { openMyOrdersGui(p, 0); return; }
                 openDeliverGui(p, o);
             }
@@ -1280,39 +1326,46 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             event.setCancelled(true);
             int slot = event.getRawSlot();
             if (slot < 0 || slot >= 54) return;
-            if (slot == 45 && mh.page > 0) { openMyOrdersGui(p, mh.page - 1); return; }
-            if (slot == 48) { collectAllWaiting(p); openMyOrdersGui(p, mh.page); return; }
+            if (slot == 45 && mh.page > 0) { playDown(p); openMyOrdersGui(p, mh.page - 1); return; }
+            if (slot == 48) { playClick(p); collectAllWaiting(p); openMyOrdersGui(p, mh.page); return; }
             if (slot == 49) {
                 if (countOpenOrders(p.getUniqueId()) >= maxOpenOrders) {
+                    playError(p);
                     p.sendMessage(color("&cYou already have " + maxOpenOrders + " open buy orders."));
                     return;
                 }
                 if (event.isShiftClick()) {
                     ItemStack held = p.getInventory().getItemInMainHand();
                     if (held == null || held.getType() == Material.AIR || !isOrderAllowed(held.getType())) {
+                        playError(p);
                         p.sendMessage(color("&cHold a valid item in your hand first."));
                         return;
                     }
+                    playClick(p);
                     ItemStack tpl = held.clone(); tpl.setAmount(1);
                     SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
                     openCreateOrderGui(p, tpl, hasExactMeta(tpl), 64, sug.price, defaultDurationDays, null);
                 } else {
+                    playClick(p);
                     openCatalogGui(p, 0, "");
                 }
                 return;
             }
-            if (slot == 50) { openBoardGui(p, new BoardState()); return; }
-            if (slot == 53) { openMyOrdersGui(p, mh.page + 1); return; }
+            if (slot == 50) { playClick(p); openBoardGui(p, new BoardState()); return; }
+            if (slot == 53) { playUp(p); openMyOrdersGui(p, mh.page + 1); return; }
             Long orderId = mh.slotToOrderId.get(slot);
             if (orderId != null) {
                 BuyOrder o = orders.get(orderId);
-                if (o == null || !o.ownerUuid.equals(p.getUniqueId())) { openMyOrdersGui(p, mh.page); return; }
+                if (o == null || !o.ownerUuid.equals(p.getUniqueId())) { playError(p); openMyOrdersGui(p, mh.page); return; }
                 if (event.getClick() == ClickType.SHIFT_RIGHT) {
+                    playDown(p);
                     cancelOrder(p, o);
                     openMyOrdersGui(p, mh.page);
                 } else if (event.getClick() == ClickType.RIGHT) {
+                    playClick(p);
                     openCreateOrderGui(p, o.template, o.exactMatch, o.amount, o.unitPrice, defaultDurationDays, o.id);
                 } else {
+                    playClick(p);
                     if (o.getPendingCount() > 0) {
                         collectOrderItems(p, o);
                         saveOrders();
@@ -1327,8 +1380,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             event.setCancelled(true);
             int slot = event.getRawSlot();
             if (slot < 0 || slot >= 54) return;
-            if (slot == 45 && ch.page > 0) { openCatalogGui(p, ch.page - 1, ch.search); return; }
+            if (slot == 45 && ch.page > 0) { playDown(p); openCatalogGui(p, ch.page - 1, ch.search); return; }
             if (slot == 48) {
+                playClick(p);
                 if (event.getClick() == ClickType.RIGHT) { openCatalogGui(p, 0, ""); return; }
                 pendingChat.put(p.getUniqueId(), PendingChatInput.forCatalogSearch());
                 p.closeInventory();
@@ -1338,18 +1392,21 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             if (slot == 49) {
                 ItemStack held = p.getInventory().getItemInMainHand();
                 if (held == null || held.getType() == Material.AIR || !isOrderAllowed(held.getType())) {
+                    playError(p);
                     p.sendMessage(color("&cHold a valid item in your hand first."));
                     return;
                 }
+                playClick(p);
                 ItemStack tpl = held.clone(); tpl.setAmount(1);
                 SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
                 openCreateOrderGui(p, tpl, hasExactMeta(tpl), 64, sug.price, defaultDurationDays, null);
                 return;
             }
-            if (slot == 50) { openMyOrdersGui(p, 0); return; }
-            if (slot == 53) { openCatalogGui(p, ch.page + 1, ch.search); return; }
+            if (slot == 50) { playDown(p); openMyOrdersGui(p, 0); return; }
+            if (slot == 53) { playUp(p); openCatalogGui(p, ch.page + 1, ch.search); return; }
             Material mat = ch.slotToMat.get(slot);
             if (mat != null) {
+                playClick(p);
                 ItemStack tpl = new ItemStack(mat, 1);
                 SuggestedPrice sug = computeSuggestedBuyPrice(p, tpl);
                 openCreateOrderGui(p, tpl, false, 64, sug.price, defaultDurationDays, null);
@@ -1364,46 +1421,84 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             SuggestedPrice sug = computeSuggestedBuyPrice(p, ch.template);
             double bestOpen = getBestOpenOrderPrice(ch.template, ch.editOrderId);
 
-            if (slot == 19) { ch.unitPrice = clampPrice(ch.unitPrice * 0.90); reopenCreate(p, ch); return; }
-            if (slot == 20) { ch.unitPrice = clampPrice(ch.unitPrice * 0.95); reopenCreate(p, ch); return; }
+            if (slot == 19) { ch.unitPrice = clampPrice(ch.unitPrice * 0.90); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
+            if (slot == 20) { ch.unitPrice = clampPrice(ch.unitPrice * 0.95); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
             if (slot == 21) {
+                ch.confirmArmed = false;
+                playClick(p);
                 pendingChat.put(p.getUniqueId(), PendingChatInput.forCustomPrice(ch));
                 p.closeInventory();
                 p.sendMessage(color("&8[&aOrders&8] &eType price per item (2.5k, 1m work) or &ccancel&e:"));
                 return;
             }
-            if (slot == 22) { ch.unitPrice = clampPrice(ch.unitPrice * 1.05); reopenCreate(p, ch); return; }
-            if (slot == 23) { ch.unitPrice = clampPrice(ch.unitPrice * 1.10); reopenCreate(p, ch); return; }
-            if (slot == 24) { ch.unitPrice = clampPrice(ch.unitPrice * 1.25); reopenCreate(p, ch); return; }
+            if (slot == 22) { ch.unitPrice = clampPrice(ch.unitPrice * 1.05); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
+            if (slot == 23) { ch.unitPrice = clampPrice(ch.unitPrice * 1.10); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
+            if (slot == 24) { ch.unitPrice = clampPrice(ch.unitPrice * 1.25); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
             if (slot == 25) {
                 ch.unitPrice = bestOpen > 0 ? clampPrice(bestOpen * 1.01) : sug.price;
+                ch.confirmArmed = false;
+                playUp(p);
                 reopenCreate(p, ch);
                 return;
             }
             if (ch.editOrderId == null) {
-                if (slot == 28) { ch.amount = Math.max(1, ch.amount - 64); reopenCreate(p, ch); return; }
-                if (slot == 29) { ch.amount = Math.max(1, ch.amount - 16); reopenCreate(p, ch); return; }
+                if (slot == 28) { ch.amount = Math.max(1, ch.amount - 64); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
+                if (slot == 29) { ch.amount = Math.max(1, ch.amount - 16); ch.confirmArmed = false; playDown(p); reopenCreate(p, ch); return; }
                 if (slot == 30) {
                     int idx = 0;
                     for (int i = 0; i < DURATION_DAYS_OPTIONS.length; i++) {
                         if (DURATION_DAYS_OPTIONS[i] == ch.durationDays) { idx = i; break; }
                     }
                     ch.durationDays = DURATION_DAYS_OPTIONS[(idx + 1) % DURATION_DAYS_OPTIONS.length];
+                    ch.confirmArmed = false;
+                    playClick(p);
                     reopenCreate(p, ch);
                     return;
                 }
                 if (slot == 31) {
+                    ch.confirmArmed = false;
+                    playClick(p);
                     pendingChat.put(p.getUniqueId(), PendingChatInput.forCustomAmount(ch));
                     p.closeInventory();
                     p.sendMessage(color("&8[&aOrders&8] &eType amount (1 to " + maxAmount + ") or &ccancel&e:"));
                     return;
                 }
-                if (slot == 32) { ch.amount = Math.min(maxAmount, ch.amount + 256); reopenCreate(p, ch); return; }
-                if (slot == 33) { ch.amount = Math.min(maxAmount, ch.amount + 16); reopenCreate(p, ch); return; }
-                if (slot == 34) { ch.amount = Math.min(maxAmount, ch.amount + 64); reopenCreate(p, ch); return; }
+                if (slot == 32) { ch.amount = Math.min(maxAmount, ch.amount + 256); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
+                if (slot == 33) { ch.amount = Math.min(maxAmount, ch.amount + 16); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
+                if (slot == 34) { ch.amount = Math.min(maxAmount, ch.amount + 64); ch.confirmArmed = false; playUp(p); reopenCreate(p, ch); return; }
             }
-            if (slot == 45) { openMyOrdersGui(p, 0); return; }
+            if (slot == 45) { playDown(p); openMyOrdersGui(p, 0); return; }
             if (slot == 49) {
+                if (!ch.confirmArmed) {
+                    if (ch.editOrderId == null) {
+                        if (countOpenOrders(p.getUniqueId()) >= maxOpenOrders) {
+                            playError(p);
+                            p.sendMessage(color("&cYou already have " + maxOpenOrders + " open orders."));
+                            return;
+                        }
+                        double total = round2(ch.amount * ch.unitPrice);
+                        if (plugin.getEconomyPublic().getBalance(p) < total) {
+                            playError(p);
+                            p.sendMessage(color("&cInsufficient funds. Need &6" + plugin.fmtMoneyPublic(total)
+                                + "&c, you have &f" + plugin.fmtMoneyPublic(plugin.getEconomyPublic().getBalance(p)) + "&c."));
+                            return;
+                        }
+                    } else {
+                        BuyOrder ex = orders.get(ch.editOrderId);
+                        if (ex != null) {
+                            double diff = round2(round2(ex.getRemaining() * ch.unitPrice) - ex.escrow);
+                            if (diff > 0.005 && plugin.getEconomyPublic().getBalance(p) < diff) {
+                                playError(p);
+                                p.sendMessage(color("&cNeed &6" + plugin.fmtMoneyPublic(diff) + "&c more to raise this order."));
+                                return;
+                            }
+                        }
+                    }
+                    ch.confirmArmed = true;
+                    playArm(p);
+                    reopenCreate(p, ch);
+                    return;
+                }
                 if (ch.editOrderId != null) {
                     applyPriceUpdate(p, ch);
                 } else {
@@ -1418,9 +1513,9 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             if (raw >= 36 && raw < 54) {
                 event.setCancelled(true);
                 BuyOrder o = orders.get(dh.orderId);
-                if (o == null) { p.closeInventory(); return; }
-                if (raw == 45) { p.closeInventory(); openBoardGui(p, new BoardState()); return; }
-                if (raw == 47) { fillDeliverGuiFromInventory(p, dh, o); return; }
+                if (o == null) { playError(p); p.closeInventory(); return; }
+                if (raw == 45) { playDown(p); p.closeInventory(); openBoardGui(p, new BoardState()); return; }
+                if (raw == 47) { playUp(p); fillDeliverGuiFromInventory(p, dh, o); return; }
                 if (raw == 49) { confirmDelivery(p, dh, o); }
             }
             return;
@@ -1429,7 +1524,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (holder instanceof OrderSellConfirmHolder sh) {
             event.setCancelled(true);
             int slot = event.getRawSlot();
-            if (slot == 11) { p.closeInventory(); return; }
+            if (slot == 11) { playDown(p); p.closeInventory(); return; }
             if (slot == 15 && !sh.consumed) {
                 sh.consumed = true;
                 executeSellPlan(p, sh);
@@ -1497,7 +1592,27 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     }
 
     private void reopenCreate(Player p, OrderCreateHolder ch) {
-        openCreateOrderGui(p, ch.template, ch.exactMatch, ch.amount, ch.unitPrice, ch.durationDays, ch.editOrderId);
+        openCreateOrderGui(p, ch.template, ch.exactMatch, ch.amount, ch.unitPrice, ch.durationDays, ch.editOrderId, ch.confirmArmed);
+    }
+
+    private void playUp(Player p) {
+        p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.4f);
+    }
+
+    private void playDown(Player p) {
+        p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.75f);
+    }
+
+    private void playClick(Player p) {
+        p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.1f);
+    }
+
+    private void playArm(Player p) {
+        p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.6f, 1.2f);
+    }
+
+    private void playError(Player p) {
+        p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
     }
 
     // -------------------- Order Lifecycle Actions --------------------
@@ -2042,14 +2157,16 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         double unitPrice;
         int durationDays;
         final Long editOrderId;
+        boolean confirmArmed;
         Inventory inv;
-        OrderCreateHolder(ItemStack template, boolean exactMatch, int amount, double unitPrice, int durationDays, Long editOrderId) {
+        OrderCreateHolder(ItemStack template, boolean exactMatch, int amount, double unitPrice, int durationDays, Long editOrderId, boolean confirmArmed) {
             this.template = template;
             this.exactMatch = exactMatch;
             this.amount = amount;
             this.unitPrice = unitPrice;
             this.durationDays = durationDays;
             this.editOrderId = editOrderId;
+            this.confirmArmed = confirmArmed;
         }
         @Override public Inventory getInventory() { return inv; }
     }
