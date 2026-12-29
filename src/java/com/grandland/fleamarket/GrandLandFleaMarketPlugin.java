@@ -722,11 +722,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         gui.setItem(46, makeButton(state.category.icon,
             "&bCategory: &f" + state.category.displayName,
-            Arrays.asList("&7Click to cycle category filter", "&8(" + filtered.size() + " matching offers)")));
+            Arrays.asList(
+                "&eRight-Click: &7Next category →",
+                "&eLeft-Click: &7← Previous category",
+                "&8(" + filtered.size() + " matching offers)"
+            )));
 
         gui.setItem(47, makeButton(Material.HOPPER,
             "&aSort: &f" + state.sortMode.displayName,
-            Collections.singletonList("&7Click to cycle sort order")));
+            Arrays.asList(
+                "&eRight-Click: &7Next sort →",
+                "&eLeft-Click: &7← Previous sort"
+            )));
 
         gui.setItem(48, makeButton(Material.COMPASS,
             "&eSearch Flea Market",
@@ -1158,13 +1165,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
         if (slot == 46) {
-            st.category = st.category.next();
+            st.category = event.isRightClick() ? st.category.next() : st.category.prev();
             st.page = 0;
             openMarketGui(p, st);
             return;
         }
         if (slot == 47) {
-            st.sortMode = st.sortMode.next();
+            st.sortMode = event.isRightClick() ? st.sortMode.next() : st.sortMode.prev();
             st.page = 0;
             openMarketGui(p, st);
             return;
@@ -3566,6 +3573,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             Category[] v = values();
             return v[(ordinal() + 1) % v.length];
         }
+
+        Category prev() {
+            Category[] v = values();
+            return v[(ordinal() - 1 + v.length) % v.length];
+        }
     }
 
     private enum SortMode {
@@ -3583,6 +3595,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         SortMode next() {
             SortMode[] v = values();
             return v[(ordinal() + 1) % v.length];
+        }
+
+        SortMode prev() {
+            SortMode[] v = values();
+            return v[(ordinal() - 1 + v.length) % v.length];
         }
     }
 

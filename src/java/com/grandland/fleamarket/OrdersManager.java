@@ -802,7 +802,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             st.page > 0 ? "&e← Previous Page" : "&8First Page",
             Collections.singletonList("&7Page " + (st.page + 1) + " of " + totalPages)));
         inv.setItem(46, uiBtn(Material.HOPPER, "&aSort: &f" + st.sort.label,
-            Collections.singletonList("&7Click to cycle sort order")));
+            Arrays.asList(
+                "&eRight-Click: &7Next sort →",
+                "&eLeft-Click: &7← Previous sort"
+            )));
         inv.setItem(47, uiBtn(st.deliverableOnly ? Material.LIME_DYE : Material.GRAY_DYE,
             st.deliverableOnly ? "&aFilter: Deliverable Only" : "&7Filter: All Open Orders",
             Collections.singletonList("&7Show only orders matching your inventory")));
@@ -1191,7 +1194,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             inv.setItem(33, uiBtn(Material.LIME_CONCRETE, "&a+16", Collections.emptyList()));
             inv.setItem(34, uiBtn(Material.GREEN_CONCRETE, "&a+64", Collections.emptyList()));
             inv.setItem(30, uiBtn(Material.CLOCK, "&eDuration: &f" + h.durationDays + " days",
-                Collections.singletonList("&7Click to cycle (1d / 3d / 7d / 14d / 30d)")));
+                Arrays.asList(
+                    "&eRight-Click: &7Longer → &8(1d / 3d / 7d / 14d / 30d)",
+                    "&eLeft-Click: &7← Shorter"
+                )));
             inv.setItem(32, uiBtn(Material.EMERALD_ORE, "&a+256", Collections.emptyList()));
         }
 
@@ -1343,7 +1349,13 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             int slot = event.getRawSlot();
             if (slot < 0 || slot >= 54) return;
             if (slot == 45 && bh.state.page > 0) { playDown(p); bh.state.page--; openBoardGui(p, bh.state); return; }
-            if (slot == 46) { playClick(p); bh.state.sort = bh.state.sort.next(); bh.state.page = 0; openBoardGui(p, bh.state); return; }
+            if (slot == 46) {
+                playClick(p);
+                bh.state.sort = event.isRightClick() ? bh.state.sort.next() : bh.state.sort.prev();
+                bh.state.page = 0;
+                openBoardGui(p, bh.state);
+                return;
+            }
             if (slot == 47) { playClick(p); bh.state.deliverableOnly = !bh.state.deliverableOnly; bh.state.page = 0; openBoardGui(p, bh.state); return; }
             if (slot == 48) {
                 playClick(p);
@@ -1506,7 +1518,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                     for (int i = 0; i < DURATION_DAYS_OPTIONS.length; i++) {
                         if (DURATION_DAYS_OPTIONS[i] == ch.durationDays) { idx = i; break; }
                     }
-                    ch.durationDays = DURATION_DAYS_OPTIONS[(idx + 1) % DURATION_DAYS_OPTIONS.length];
+                    int len = DURATION_DAYS_OPTIONS.length;
+                    ch.durationDays = DURATION_DAYS_OPTIONS[event.isRightClick() ? (idx + 1) % len : (idx - 1 + len) % len];
                     ch.confirmArmed = false;
                     playClick(p);
                     reopenCreate(p, ch);
@@ -2668,6 +2681,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         BoardSort next() {
             BoardSort[] vals = values();
             return vals[(ordinal() + 1) % vals.length];
+        }
+        BoardSort prev() {
+            BoardSort[] vals = values();
+            return vals[(ordinal() - 1 + vals.length) % vals.length];
         }
     }
 
