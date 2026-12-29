@@ -2362,6 +2362,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             reason = durPct < 100
                 ? formatPercent(shopDiscountPercent) + " below /shop (" + durPct + "% dur)"
                 : formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+        } else if (shopSellUnit > 0.0) {
+            // Priority 2d: Sell-only /shop item (e.g. Z_EverythingElse: furnaces, signs, etc.)
+            int durPct = getDurabilityPercent(stack);
+            double durMult = getUnenchantedDurabilityMultiplier(stack);
+            chosenUnit = shopSellUnit * 2.0 * durMult;
+            reason = durPct < 100
+                ? "2x /shop sell (" + durPct + "% dur)"
+                : "2x /shop sell (" + formatMoney(shopSellUnit) + "/ea)";
         }
 
         if (chosenUnit > 0.0) {
@@ -2840,6 +2848,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return calculateEnchantedGearValue(seller, stack, shopBuy);
         }
         if (shopBuy > 0.0) return shopBuy * getUnenchantedDurabilityMultiplier(stack);
+        double shopSell = getShopUnitSellPrice(seller, stack);
+        if (shopSell > 0.0) return shopSell * 2.0 * getUnenchantedDurabilityMultiplier(stack);
         return estimateExtractionKeyValue(stack);
     }
 
