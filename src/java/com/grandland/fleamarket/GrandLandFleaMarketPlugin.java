@@ -2291,6 +2291,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             } else {
                 reason = "Extraction Key Estimate";
             }
+        } else if (estimateMountBridleValue(stack) > 0.0) {
+            // Priority 2a-mount: Collectible Mount Bridles BEFORE Enchanted Gear (bridles have a cosmetic glow enchant!)
+            chosenUnit = estimateMountBridleValue(stack);
+            String rarity = getFirRarity(stack);
+            reason = (rarity != null ? rarity + " " : "") + "Mount Bridle Estimate";
         } else if (stack.getType() == Material.ENCHANTED_BOOK) {
             // Priority 2a: If /shop sells this exact book, undercut /shop directly; otherwise use live /shop-backed multi-enchant math!
             if (shopBuyUnit > 0.0) {
@@ -2323,8 +2328,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         if (chosenUnit > 0.0) {
-            // Never auto-price above /shop buy price when /shop sells this exact item (skip custom Extraction Keys)!
-            if (shopBuyUnit > 0.0 && estimateExtractionKeyValue(stack) <= 0.0) {
+            // Never auto-price above /shop buy price when /shop sells this exact item (skip custom Extraction Keys & Mount Bridles)!
+            if (shopBuyUnit > 0.0 && estimateExtractionKeyValue(stack) <= 0.0 && estimateMountBridleValue(stack) <= 0.0) {
                 int durPct = (!hasAnyEnchantments(stack)) ? getDurabilityPercent(stack) : 100;
                 double durMult = (!hasAnyEnchantments(stack)) ? getUnenchantedDurabilityMultiplier(stack) : 1.0;
                 double shopCap = shopBuyUnit * (1.0 - (shopDiscountPercent / 100.0)) * durMult;
@@ -2531,6 +2536,30 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
         return base;
+    }
+
+    private double estimateMountBridleValue(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return -1.0;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return -1.0;
+        boolean isBridle = meta.getPersistentDataContainer().has(
+            new NamespacedKey("grandlandextraction", "fir_mount"), PersistentDataType.STRING);
+        if (!isBridle && meta.hasDisplayName() && isFoundInRaid(item)) {
+            String dn = ChatColor.stripColor(meta.getDisplayName()).toLowerCase(Locale.ROOT);
+            isBridle = dn.contains("bridle");
+        }
+        if (!isBridle) return -1.0;
+        String rarity = getFirRarity(item);
+        if (rarity == null) return 3500.0;
+        return switch (rarity.toUpperCase(Locale.ROOT)) {
+            case "COMMON" -> 1500.0;
+            case "UNCOMMON" -> 3500.0;
+            case "RARE" -> 8500.0;
+            case "EPIC" -> 20000.0;
+            case "LEGENDARY" -> 45000.0;
+            case "ULTIMATE" -> 100000.0;
+            default -> 3500.0;
+        };
     }
 
     private static boolean hasAnyEnchantments(ItemStack item) {
@@ -2955,7 +2984,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (hasAnyEnchantments(stack)) {
             return Math.max(baseRef, calculateEnchantedGearValue(seller, stack, shopBuy));
         }
-        return Math.max(baseRef, estimateExtractionKeyValue(stack));
+        return Math.max(baseRef, Math.max(estimateExtractionKeyValue(stack), estimateMountBridleValue(stack)));
     }
 
     private void repriceUndercutAndStaleListings(Player p, GuiState st) {
