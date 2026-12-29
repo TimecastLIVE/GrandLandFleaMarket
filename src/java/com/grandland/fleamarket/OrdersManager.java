@@ -1627,9 +1627,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (!enabled) return;
         if (!(event.getPlayer() instanceof Player p)) return;
         Inventory top = event.getView().getTopInventory();
-        if (top.getHolder() != null) return;
+        InventoryHolder h = top.getHolder();
+        if (h != null && !h.getClass().getName().startsWith("me.gypopo.economyshopgui")) return;
         String stripped = ChatColor.stripColor(event.getView().getTitle());
-        if (stripped == null || !stripped.trim().equalsIgnoreCase("SellGUI")) return;
+        if (stripped == null || !stripped.toLowerCase(Locale.ROOT).contains("sellgui")) return;
         if (sellBypassUntil.getOrDefault(p.getUniqueId(), 0L) > System.currentTimeMillis()) return;
 
         List<BuyOrder> candidates = new ArrayList<>();
