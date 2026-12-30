@@ -13,9 +13,9 @@ require-property: true
 min-price: 1.0
 max-price: 100000000.0
 
-# Optional fees (5.0 = 5% Tarkov-style sale tax; physical /warp market stalls stay 0% tax!)
-listing-fee-percent: 0.0
-sale-tax-percent: 5.0
+# Upfront listing fee (5.0 = 5% non-refundable upfront fee; 0% on Found in Raid; 0% sale tax; /warp market stalls stay 0%!)
+listing-fee-percent: 5.0
+sale-tax-percent: 0.0
 
 # Tarkov-style Trader Rep & Unlimited Listing Slots (as long as you own an active land claim!)
 slots:

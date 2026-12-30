@@ -594,7 +594,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.sendMessage(color("&7• &e/flea sell &7— Open &aBulk Auto-Price Sell GUI &7(undercuts /flea & /shop!)"));
         p.sendMessage(color("&7• &e/flea sell <price> &7— Quick-list held item permanently (requires active claim)"));
         p.sendMessage(color("&7• &e/flea sellset <price> [name] &7— List &d2–9 items as an atomic set &7(sold together!)"));
-        p.sendMessage(color("&7• &e/flea fir &7— Filter to &6✔ Found in Raid &7items &a(0% sale tax!)"));
+        p.sendMessage(color("&7• &e/flea fir &7— Filter to &6✔ Found in Raid &7items &a(0% listing fee & tax!)"));
         p.sendMessage(color("&7• &e/flea search <term> &7— Search items & enchantments"));
         p.sendMessage(color("&7• &e/flea seller <name> &7— Filter by seller &8| &e/flea my &7— Manage your listings"));
         p.sendMessage(color("&7• &e/flea pickup &7— Claim returned items &8| &e/flea rep &7— View Trader Rep & slots"));
@@ -630,14 +630,17 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return;
         }
 
-        if (listingFeePercent > 0.0) {
-            double fee = round2(price * (listingFeePercent / 100.0));
+        double effFeePct = effectiveListingFeePercent(hand);
+        double feePaid = 0.0;
+        if (effFeePct > 0.0) {
+            double fee = round2(price * (effFeePct / 100.0));
             if (fee > 0.0) {
                 if (!economy.has(p, fee)) {
-                    p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the listing fee."));
+                    p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the non-refundable " + formatPercent(effFeePct) + " listing fee."));
                     return;
                 }
                 economy.withdrawPlayer(p, fee);
+                feePaid = fee;
             }
         }
 
@@ -648,8 +651,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         saveData();
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.3f);
+        String feeNote = isFoundInRaid(listed)
+            ? "&a0% FiR Fee! "
+            : (feePaid > 0.0 ? "&7Fee: &c-" + formatMoney(feePaid) + " &7(" + formatPercent(effFeePct) + " upfront) · " : "");
         p.sendMessage(color("&8[&6Flea Market&8] &aListed &e" + listed.getAmount() + "x " + friendlyItemName(listed)
             + " &afor &e" + formatMoney(price) + " &7("
+            + feeNote
             + (addedSlots == 0 ? "Merged into existing stack! " : "")
             + "Permanent while you own property! Slots: " + (used + addedSlots) + "/" + (cap >= 100000 ? "Unlimited" : cap) + ")"));
     }
@@ -1777,7 +1784,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&7Sell any &e2–9 items &7above together",
                 "&7as one atomic listing (cannot be split)!",
                 "&aAuto-detects armor set names!",
-                "&6All ✔ Found in Raid = 0% sale tax!"
+                "&6All ✔ Found in Raid = 0% listing fee & tax!"
             )));
 
         p.openInventory(gui);
@@ -1796,6 +1803,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         int manualCount = 0;
         int clampedCount = 0;
         double totalGross = 0.0;
+        double totalListingFees = 0.0;
 
         for (int i = 0; i < Math.min(PAGE_SIZE, entries.size()); i++) {
             ReviewEntry e = entries.get(i);
@@ -1803,6 +1811,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             if (e.price > 0.0 && withinCap) {
                 readyCount++;
                 totalGross = round2(totalGross + e.price);
+                double effFee = effectiveListingFeePercent(e.item);
+                if (effFee > 0.0) {
+                    totalListingFees = round2(totalListingFees + round2(e.price * (effFee / 100.0)));
+                }
             } else if (e.price <= 0.0) {
                 manualCount++;
             }
@@ -1822,8 +1834,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         List<String> sumLore = new ArrayList<>();
         sumLore.add("&7Ready to List: &a" + readyCount + " &7item(s) &8(Slots avail: " + avail + ")");
         sumLore.add("&7Total Listing Value: &e" + formatMoney(totalGross));
+        if (listingFeePercent > 0.0) {
+            sumLore.add("&7Upfront Fee (" + formatPercent(listingFeePercent) + ", non-refundable): &c-" + formatMoney(totalListingFees) + " &8(0% FiR)");
+        }
         if (saleTaxPercent > 0.0) {
-            sumLore.add("&7Est. Payout (after " + formatPercent(saleTaxPercent) + " tax): &a" + formatMoney(estNet));
+            sumLore.add("&7Est. Payout (after " + formatPercent(saleTaxPercent) + " sale tax): &a" + formatMoney(estNet));
+        } else if (listingFeePercent > 0.0) {
+            sumLore.add("&7Est. Net Profit (if sold): &a" + formatMoney(round2(totalGross - totalListingFees)));
         }
         if (manualCount > 0) {
             sumLore.add("&c⚠ " + manualCount + " item(s) need a manual price &8(Shift-Left-Click)");
@@ -1873,10 +1890,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 lore.add(color("&7List Price: &a&l" + formatMoney(e.price)
                     + (e.item.getAmount() > 1 ? (" &8(" + formatMoney(unit) + "/ea)") : "")));
                 if (isFoundInRaid(e.item)) {
-                    lore.add(color("&7You Receive: &a" + formatMoney(e.price) + " &a(0% FiR Tax!)"));
-                } else if (saleTaxPercent > 0.0) {
+                    lore.add(color("&7Listing Fee: &a" + currencySymbol + "0 &a(0% FiR Fee!)"));
+                    lore.add(color("&7On Sale: &a" + formatMoney(e.price)));
+                } else {
+                    if (listingFeePercent > 0.0) {
+                        double upFee = round2(e.price * (listingFeePercent / 100.0));
+                        lore.add(color("&7Listing Fee: &c-" + formatMoney(upFee) + " &8(" + formatPercent(listingFeePercent) + " upfront)"));
+                    }
                     double net = round2(e.price * (1.0 - (saleTaxPercent / 100.0)));
-                    lore.add(color("&7You Receive: &e" + formatMoney(net) + " &8(after " + formatPercent(saleTaxPercent) + " tax)"));
+                    if (saleTaxPercent > 0.0) {
+                        lore.add(color("&7You Receive on Sale: &e" + formatMoney(net) + " &8(after " + formatPercent(saleTaxPercent) + " sale tax)"));
+                    } else if (listingFeePercent > 0.0) {
+                        lore.add(color("&7You Receive on Sale: &a" + formatMoney(e.price) + " &8(0% sale tax)"));
+                    }
                 }
             } else {
                 lore.add(color("&c&lNEEDS MANUAL PRICE &8(Not in /flea or /shop)"));
@@ -1902,7 +1928,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 lore.add(color("&7Est. Book Value: &f~" + formatMoney(roundCleanPrice(estFull)) + " &8(lvl-scaled)"));
             }
             if (e.shopSellTotal > 0.0) {
-                double effectiveTax = isFoundInRaid(e.item) ? 0.0 : saleTaxPercent;
+                double effectiveTax = effectiveTotalFeePercent(e.item);
                 double net = e.price > 0.0 ? round2(e.price * (1.0 - (effectiveTax / 100.0))) : 0.0;
                 if (e.price > 0.0 && net < e.shopSellTotal) {
                     lore.add(color("&c&l⚠ WARNING: Less than /sell (" + formatMoney(e.shopSellTotal) + ")!"));
@@ -2171,6 +2197,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         int addedSlots = 0;
         int returnedCount = 0;
         double totalListed = 0.0;
+        double totalFeesPaid = 0.0;
 
         for (ReviewEntry e : batch) {
             if (e.price < minPrice || e.price > maxPrice || addedSlots >= avail) {
@@ -2178,14 +2205,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 returnedCount++;
                 continue;
             }
-            if (listingFeePercent > 0.0) {
-                double fee = round2(e.price * (listingFeePercent / 100.0));
+            double effFeePct = effectiveListingFeePercent(e.item);
+            if (effFeePct > 0.0) {
+                double fee = round2(e.price * (effFeePct / 100.0));
                 if (fee > 0.0 && !economy.has(p, fee)) {
                     returnItemSafely(p, e.item);
                     returnedCount++;
                     continue;
                 }
-                if (fee > 0.0) economy.withdrawPlayer(p, fee);
+                if (fee > 0.0) {
+                    economy.withdrawPlayer(p, fee);
+                    totalFeesPaid = round2(totalFeesPaid + fee);
+                }
             }
             addedSlots += addOrMergeListing(p.getUniqueId(), p.getName(), e.item.clone(), e.price, System.currentTimeMillis());
             listedCount++;
@@ -2196,8 +2227,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.closeInventory();
         if (listedCount > 0) {
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+            String feeSummary = totalFeesPaid > 0.0 ? " &7(Upfront Fee: &c-" + formatMoney(totalFeesPaid) + "&7)" : "";
             p.sendMessage(color("&8[&6Flea Market&8] &aListed &e" + listedCount + " &aitem(s) totaling &e"
-                + formatMoney(totalListed) + "&a! &7(Slots: " + (used + addedSlots) + "/" + (cap >= 100000 ? "Unlimited" : cap)
+                + formatMoney(totalListed) + "&a!" + feeSummary + " &7(Slots: " + (used + addedSlots) + "/" + (cap >= 100000 ? "Unlimited" : cap)
                 + (returnedCount > 0 ? "; " + returnedCount + " unpriced/extra item(s) returned" : "") + ")"));
         } else {
             p.sendMessage(color("&8[&6Flea Market&8] &eNo items were listed — all items returned safely."));
@@ -2298,8 +2330,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         double shopSellUnit = getShopUnitSellPrice(p, stack);
         double shopSellTotal = shopSellUnit > 0.0 ? round2(shopSellUnit * qty) : -1.0;
 
-        // Tax-adjusted safety floor so seller ALWAYS nets slightly more than /sell (0% tax on Found in Raid!)
-        double effectiveTax = isFoundInRaid(stack) ? 0.0 : saleTaxPercent;
+        // Fee-adjusted safety floor so seller ALWAYS nets slightly more than /sell (0% fee/tax on Found in Raid!)
+        double effectiveTax = effectiveTotalFeePercent(stack);
         double taxKeep = Math.max(0.1, 1.0 - (effectiveTax / 100.0));
         double safeFloorUnit = (respectShopSellFloor && shopSellUnit > 0.0)
             ? (shopSellUnit / taxKeep) * 1.02
@@ -2815,14 +2847,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.sendMessage(color("&8[&6Flea Market&8] &cListing slot cap reached — all items returned safely."));
                     return;
                 }
-                if (listingFeePercent > 0.0) {
-                    double fee = round2(parsed * (listingFeePercent / 100.0));
+                double effFeePct = effectiveListingFeePercentForBundle(setPend.items);
+                double feePaid = 0.0;
+                if (effFeePct > 0.0) {
+                    double fee = round2(parsed * (effFeePct / 100.0));
                     if (fee > 0.0 && !economy.has(p, fee)) {
                         pendingSetPrices.put(p.getUniqueId(), setPend);
-                        p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the listing fee (or type &fcancel&c):"));
+                        p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the non-refundable " + formatPercent(effFeePct) + " listing fee (or type &fcancel&c):"));
                         return;
                     }
-                    if (fee > 0.0) economy.withdrawPlayer(p, fee);
+                    if (fee > 0.0) {
+                        economy.withdrawPlayer(p, fee);
+                        feePaid = fee;
+                    }
                 }
                 long id = nextListingId++;
                 Listing created = new Listing(id, p.getUniqueId(), p.getName(), setPend.items.get(0).clone(),
@@ -2830,7 +2867,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 listings.put(id, created);
                 saveData();
                 p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-                String firNote = isListingFoundInRaid(created) ? " &a(0% FiR Tax!)" : "";
+                String firNote = isListingFoundInRaid(created)
+                    ? " &a(0% FiR Fee!)"
+                    : (feePaid > 0.0 ? " &7(Fee: &c-" + formatMoney(feePaid) + "&7)" : "");
                 p.sendMessage(color("&8[&6Flea Market&8] &aListed Set &d" + setPend.title + " &8(" + setPend.items.size()
                     + " items) &afor &e" + formatMoney(parsed) + firNote + "&a!"));
             });
@@ -2988,7 +3027,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         // 1. Live /vendor sell-floor safety check (rank-aware!) -> bump UP to close arbitrage
         double shopSellUnit = getShopUnitSellPrice(p, l.item);
-        double effectiveTax = isFoundInRaid(l.item) ? 0.0 : saleTaxPercent;
+        double effectiveTax = effectiveTotalFeePercent(l.item);
         double taxKeep = Math.max(0.1, 1.0 - (effectiveTax / 100.0));
         double safeFloorUnit = (respectShopSellFloor && shopSellUnit > 0.0)
             ? (shopSellUnit / taxKeep) * 1.02 : -1.0;
@@ -3942,6 +3981,26 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private double effectiveListingFeePercent(ItemStack item) {
+        return isFoundInRaid(item) ? 0.0 : listingFeePercent;
+    }
+
+    private boolean areAllFoundInRaid(List<ItemStack> items) {
+        if (items == null || items.isEmpty()) return false;
+        for (ItemStack it : items) {
+            if (!isFoundInRaid(it)) return false;
+        }
+        return true;
+    }
+
+    private double effectiveListingFeePercentForBundle(List<ItemStack> items) {
+        return areAllFoundInRaid(items) ? 0.0 : listingFeePercent;
+    }
+
+    private double effectiveTotalFeePercent(ItemStack item) {
+        return isFoundInRaid(item) ? 0.0 : Math.min(80.0, saleTaxPercent + listingFeePercent);
+    }
+
     private boolean isListingFoundInRaid(Listing l) {
         if (l == null) return false;
         if (!l.isBundle()) return isFoundInRaid(l.item);
@@ -4009,7 +4068,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 "&7Total Set Price: " + (hasPrePrice ? "&a" + formatMoney(prePrice) : "&eTyped in chat after confirm"),
                 "&7Title: &f" + (customTitle != null && !customTitle.isEmpty() ? customTitle : "&8(Auto-detected)"),
                 "&aSold together — buyers cannot split!",
-                "&6All ✔ Found in Raid = 0% sale tax!"
+                "&6All ✔ Found in Raid = 0% listing fee & tax!"
             )));
         gui.setItem(24, makeButton(Material.EMERALD_BLOCK,
             hasPrePrice ? "&a&lConfirm & List Set" : "&a&lConfirm & Enter Price in Chat",
@@ -4061,13 +4120,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.sendMessage(color("&8[&6Flea Market&8] &cYou've reached your listing slot cap (&e" + used + "/" + cap + "&c)!"));
                     return;
                 }
-                if (listingFeePercent > 0.0) {
-                    double fee = round2(holder.price * (listingFeePercent / 100.0));
+                double effFeePct = effectiveListingFeePercentForBundle(items);
+                double feePaid = 0.0;
+                if (holder.price > 0.0 && effFeePct > 0.0) {
+                    double fee = round2(holder.price * (effFeePct / 100.0));
                     if (fee > 0.0 && !economy.has(p, fee)) {
-                        p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the listing fee!"));
+                        p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the non-refundable " + formatPercent(effFeePct) + " listing fee!"));
                         return;
                     }
-                    if (fee > 0.0) economy.withdrawPlayer(p, fee);
+                    if (fee > 0.0) {
+                        economy.withdrawPlayer(p, fee);
+                        feePaid = fee;
+                    }
                 }
                 String title = holder.customTitle;
                 if (title == null || title.isEmpty()) {
@@ -4092,7 +4156,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 saveData();
                 p.closeInventory();
                 p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-                String firNote = isListingFoundInRaid(created) ? " &a(0% FiR Tax!)" : "";
+                String firNote = isListingFoundInRaid(created)
+                    ? " &a(0% FiR Fee!)"
+                    : (feePaid > 0.0 ? " &7(Fee: &c-" + formatMoney(feePaid) + "&7)" : "");
                 p.sendMessage(color("&8[&6Flea Market&8] &aListed Set &d" + title + " &8(" + items.size()
                     + " items) &afor &e" + formatMoney(holder.price) + firNote + "&a!"));
             }
@@ -4160,7 +4226,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             meta.setDisplayName(color("&d&l\u2726 SET: &f" + title + " &8(" + l.bundleItems.size() + " items)"));
             List<String> lore = new ArrayList<>();
             boolean allFir = isListingFoundInRaid(l);
-            lore.add(color("&7Set Price: &a&l" + formatMoney(l.price) + (allFir ? " &6\u2714 FiR (0% Tax)" : "")));
+            lore.add(color("&7Set Price: &a&l" + formatMoney(l.price) + (allFir ? " &6\u2714 FiR (0% Fee & Tax)" : "")));
             lore.add(color("&7Seller: &e" + l.sellerName + " &8(&6\u2605 Rep " + getRepLevel(l.seller) + "&8)"));
             lore.add(color("&8&m------------------------"));
             lore.add(color("&7Included Items:"));
@@ -4214,7 +4280,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 Arrays.asList(
                     "&7Includes all &e" + l.bundleItems.size() + " &7items above!",
                     "&7Seller: &e" + l.sellerName,
-                    allFir ? "&6\u2714 Found in Raid Set (0% Tax!)" : "&7Standard tax applies to seller",
+                    allFir ? "&6\u2714 Found in Raid Set (0% Fee & Tax!)" : (saleTaxPercent > 0.0 ? "&7Standard tax applies to seller" : "&70% sale tax (listing fee paid upfront)"),
                     "&8Requires " + l.bundleItems.size() + " empty inventory slot(s)"
                 )));
         }
