@@ -115,6 +115,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private final Map<Long, Listing> listings = new LinkedHashMap<>();
     private final Map<UUID, TraderProfile> traders = new HashMap<>();
     private final Map<UUID, List<ItemStack>> pickupBoxes = new HashMap<>();
+    private org.bukkit.scheduler.BukkitTask pendingSaveTask = null;
+    private final Object fileIoLock = new Object();
 
     // Players currently typing a search term, custom batch price, or custom buy quantity in chat
     private final Map<UUID, GuiState> pendingSearch = new ConcurrentHashMap<>();
@@ -228,7 +230,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         pendingListingEdits.clear();
         if (ordersManager != null) ordersManager.disable();
         if (demandTracker != null) demandTracker.disable();
-        saveData();
+        saveDataSync();
     }
 
     private void loadSettings() {
@@ -642,14 +644,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         ItemStack listed = hand.clone();
         p.getInventory().setItemInMainHand(null);
 
-        long id = nextListingId++;
-        Listing l = new Listing(id, p.getUniqueId(), p.getName(), listed, price, System.currentTimeMillis());
-        listings.put(id, l);
+        int addedSlots = addOrMergeListing(p.getUniqueId(), p.getName(), listed, price, System.currentTimeMillis());
         saveData();
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.3f);
         p.sendMessage(color("&8[&6Flea Market&8] &aListed &e" + listed.getAmount() + "x " + friendlyItemName(listed)
-            + " &afor &e" + formatMoney(price) + " &7(Permanent while you own property! Slots: " + (used + 1) + "/" + cap + ")"));
+            + " &afor &e" + formatMoney(price) + " &7("
+            + (addedSlots == 0 ? "Merged into existing stack! " : "")
+            + "Permanent while you own property! Slots: " + (used + addedSlots) + "/" + (cap >= 100000 ? "Unlimited" : cap) + ")"));
     }
 
     private void handlePickup(Player p) {
@@ -714,7 +716,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (state.myListingsOnly) {
             title = color("&6My Flea Listings &8(" + (state.page + 1) + "/" + totalPages + ")");
         } else if (!state.itemFilterSig.isEmpty()) {
-            title = color("&6Offers: &e" + truncate(state.itemFilterLabel, 13) + " &8(" + (state.page + 1) + "/" + totalPages + ")");
+            title = color("&6Buy: &e" + truncate(state.itemFilterLabel, 15) + " &8(" + (state.page + 1) + "/" + totalPages + ")");
         } else if (state.searchQuery != null && !state.searchQuery.isEmpty()) {
             title = color("&6Flea: &e" + truncate(state.searchQuery, 14) + " &8(" + (state.page + 1) + "/" + totalPages + ")");
         } else if (state.sellerFilter != null && !state.sellerFilter.isEmpty()) {
@@ -750,12 +752,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             state.page > 0 ? "&e← Previous Page" : "&8First Page",
             Collections.singletonList("&7Page " + (state.page + 1) + " of " + totalPages)));
 
+        int matchingItems = 0;
+        for (Listing fl : filtered) {
+            matchingItems += fl.isBundle() ? fl.bundleItems.size() : Math.max(1, fl.item.getAmount());
+        }
         gui.setItem(46, makeButton(state.category.icon,
             "&bCategory: &f" + state.category.displayName,
             Arrays.asList(
                 "&eRight-Click: &7Next category →",
                 "&eLeft-Click: &7← Previous category",
-                "&8(" + filtered.size() + " matching offers)"
+                "&8(" + String.format(Locale.US, "%,d", matchingItems) + " matching items)"
             )));
 
         gui.setItem(47, makeButton(Material.HOPPER,
@@ -795,7 +801,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         gui.setItem(50, makeButton(state.myListingsOnly ? Material.LIME_DYE : Material.CHEST,
             state.myListingsOnly ? "&aViewing: Your Listings" : "&eMy Listings (" + used + ")",
-            Collections.singletonList("&7Click to view or cancel your active offers")));
+            Collections.singletonList("&7Click to view or manage your listings")));
 
         int pickupCount = pickupBoxes.getOrDefault(p.getUniqueId(), Collections.emptyList()).size();
         gui.setItem(51, makeButton(pickupCount > 0 ? Material.ENDER_CHEST : Material.BARREL,
@@ -1006,8 +1012,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             if (maxUnit > minUnit + 0.005) {
                 lore.add(color("&7Price Range: &e" + formatMoney(minUnit) + " &7– &e" + formatMoney(maxUnit) + "/ea"));
             }
-            lore.add(color("&7Available: &b&l" + group.size() + " offers &8(" + totalItems + " total items, "
-                + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
+            lore.add(color("&7Available: &b&l" + String.format(Locale.US, "%,d", totalItems)
+                + (totalItems == 1 ? " item" : " items")
+                + " &8(" + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
             if (demandTracker != null && demandTracker.isPlainDemandItem(cheapest.item)) {
                 DemandTracker.DemandSummary ds = demandTracker.getSummary(cheapest.item.getType());
                 if (ds != null && ds.totalEvents >= demandTracker.getMinEvents()) {
@@ -1017,7 +1024,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         + " &8(avg " + formatMoney(avg) + "/ea)"));
                 }
             }
-            lore.add(color("&eClick to Browse All Offers →"));
+            lore.add(color("&eClick to View Prices & Buy →"));
             meta.setLore(lore);
             display.setItemMeta(meta);
         }
@@ -2161,11 +2168,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         holder.entries.clear();
 
         int listedCount = 0;
+        int addedSlots = 0;
         int returnedCount = 0;
         double totalListed = 0.0;
 
         for (ReviewEntry e : batch) {
-            if (e.price < minPrice || e.price > maxPrice || listedCount >= avail) {
+            if (e.price < minPrice || e.price > maxPrice || addedSlots >= avail) {
                 returnItemSafely(p, e.item);
                 returnedCount++;
                 continue;
@@ -2179,8 +2187,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
                 if (fee > 0.0) economy.withdrawPlayer(p, fee);
             }
-            long id = nextListingId++;
-            listings.put(id, new Listing(id, p.getUniqueId(), p.getName(), e.item.clone(), e.price, System.currentTimeMillis()));
+            addedSlots += addOrMergeListing(p.getUniqueId(), p.getName(), e.item.clone(), e.price, System.currentTimeMillis());
             listedCount++;
             totalListed = round2(totalListed + e.price);
         }
@@ -2190,7 +2197,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (listedCount > 0) {
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
             p.sendMessage(color("&8[&6Flea Market&8] &aListed &e" + listedCount + " &aitem(s) totaling &e"
-                + formatMoney(totalListed) + "&a! &7(Slots: " + (used + listedCount) + "/" + cap
+                + formatMoney(totalListed) + "&a! &7(Slots: " + (used + addedSlots) + "/" + (cap >= 100000 ? "Unlimited" : cap)
                 + (returnedCount > 0 ? "; " + returnedCount + " unpriced/extra item(s) returned" : "") + ")"));
         } else {
             p.sendMessage(color("&8[&6Flea Market&8] &eNo items were listed — all items returned safely."));
@@ -3429,46 +3436,142 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
-    private void saveData() {
-        try {
-            if (!getDataFolder().exists()) getDataFolder().mkdirs();
+    /**
+     * Merges stackable items into an existing partial listing from the same seller
+     * at the same unit price (within 0.005) up to maxStackSize. Unstackable items,
+     * tools, books, Extraction Keys, Mount Bridles, and bundles always remain separate.
+     *
+     * @return number of new listing entries created (0 if fully merged, 1 otherwise).
+     */
+    private int addOrMergeListing(UUID sellerUuid, String sellerName, ItemStack incoming, double totalPrice, long nowMs) {
+        int maxStack = Math.max(1, incoming.getMaxStackSize());
+        double unitPrice = totalPrice / Math.max(1, incoming.getAmount());
+        int remaining = Math.max(1, incoming.getAmount());
+        double remainingPrice = round2(totalPrice);
 
-            YamlConfiguration lYml = new YamlConfiguration();
-            lYml.set("next-id", nextListingId);
+        if (maxStack > 1) {
             for (Listing l : listings.values()) {
-                String base = "listings." + l.id + ".";
-                lYml.set(base + "seller", l.seller.toString());
-                lYml.set(base + "seller-name", l.sellerName);
-                lYml.set(base + "price", l.price);
-                lYml.set(base + "created-at", l.createdAtMs);
-                lYml.set(base + "item", l.item);
-                if (l.isBundle()) {
-                    lYml.set(base + "bundle-title", l.bundleTitle);
-                    lYml.set(base + "bundle-items", l.bundleItems);
+                if (remaining <= 0) break;
+                if (l.isBundle() || !l.seller.equals(sellerUuid)) continue;
+                if (l.item.getMaxStackSize() <= 1 || l.item.getAmount() >= maxStack) continue;
+                if (!l.item.isSimilar(incoming)) continue;
+                double existingUnit = l.price / Math.max(1, l.item.getAmount());
+                if (Math.abs(existingUnit - unitPrice) > 0.005) continue;
+
+                int space = maxStack - l.item.getAmount();
+                int add = Math.min(remaining, space);
+                double addPrice = (add == remaining) ? remainingPrice : round2(unitPrice * add);
+                if (add > 0 && round2(l.price + addPrice) <= maxPrice) {
+                    l.item.setAmount(l.item.getAmount() + add);
+                    l.price = round2(l.price + addPrice);
+                    remaining -= add;
+                    remainingPrice = Math.max(0.0, round2(remainingPrice - addPrice));
                 }
             }
-            for (Map.Entry<UUID, List<ItemStack>> e : pickupBoxes.entrySet()) {
-                lYml.set("pickup-boxes." + e.getKey(), e.getValue());
-            }
-            lYml.save(listingsFile);
-
-            YamlConfiguration tYml = new YamlConfiguration();
-            for (Map.Entry<UUID, TraderProfile> e : traders.entrySet()) {
-                String base = "traders." + e.getKey() + ".";
-                TraderProfile prof = e.getValue();
-                tYml.set(base + "sales", prof.completedSales);
-                tYml.set(base + "volume", prof.totalVolume);
-                tYml.set(base + "offline-sales", prof.offlineSales);
-                tYml.set(base + "offline-earned", prof.offlineEarned);
-                tYml.set(base + "property-lost-since", prof.propertyLostSinceMs);
-                tYml.set(base + "offline-liquidated", prof.offlineLiquidated);
-                tYml.set(base + "offline-liquidated-count", prof.offlineLiquidatedCount);
-                tYml.set(base + "offline-overpriced-returned", prof.offlineOverpricedReturned);
-            }
-            tYml.save(tradersFile);
-        } catch (IOException e) {
-            getLogger().severe("Failed to save Flea Market data: " + e.getMessage());
         }
+
+        if (remaining > 0) {
+            ItemStack remItem = incoming.clone();
+            remItem.setAmount(remaining);
+            double newPrice = Math.max(0.01, remainingPrice);
+            long id = nextListingId++;
+            listings.put(id, new Listing(id, sellerUuid, sellerName, remItem, newPrice, nowMs));
+            return 1;
+        }
+        return 0;
+    }
+
+    private void saveData() {
+        if (!isEnabled()) {
+            saveDataSync();
+            return;
+        }
+        if (pendingSaveTask == null) {
+            pendingSaveTask = Bukkit.getScheduler().runTaskLater(this, () -> {
+                pendingSaveTask = null;
+                snapshotAndWriteAsync();
+            }, 20L);
+        }
+    }
+
+    private String[] buildYamlSnapshots() {
+        YamlConfiguration lYml = new YamlConfiguration();
+        lYml.set("next-id", nextListingId);
+        for (Listing l : listings.values()) {
+            String base = "listings." + l.id + ".";
+            lYml.set(base + "seller", l.seller.toString());
+            lYml.set(base + "seller-name", l.sellerName);
+            lYml.set(base + "price", l.price);
+            lYml.set(base + "created-at", l.createdAtMs);
+            lYml.set(base + "item", l.item);
+            if (l.isBundle()) {
+                lYml.set(base + "bundle-title", l.bundleTitle);
+                lYml.set(base + "bundle-items", l.bundleItems);
+            }
+        }
+        for (Map.Entry<UUID, List<ItemStack>> e : pickupBoxes.entrySet()) {
+            lYml.set("pickup-boxes." + e.getKey(), e.getValue());
+        }
+
+        YamlConfiguration tYml = new YamlConfiguration();
+        for (Map.Entry<UUID, TraderProfile> e : traders.entrySet()) {
+            String base = "traders." + e.getKey() + ".";
+            TraderProfile prof = e.getValue();
+            tYml.set(base + "sales", prof.completedSales);
+            tYml.set(base + "volume", prof.totalVolume);
+            tYml.set(base + "offline-sales", prof.offlineSales);
+            tYml.set(base + "offline-earned", prof.offlineEarned);
+            tYml.set(base + "property-lost-since", prof.propertyLostSinceMs);
+            tYml.set(base + "offline-liquidated", prof.offlineLiquidated);
+            tYml.set(base + "offline-liquidated-count", prof.offlineLiquidatedCount);
+            tYml.set(base + "offline-overpriced-returned", prof.offlineOverpricedReturned);
+        }
+        return new String[] { lYml.saveToString(), tYml.saveToString() };
+    }
+
+    private void writeSnapshotsToDisk(String listingsYaml, String tradersYaml) {
+        synchronized (fileIoLock) {
+            try {
+                if (!getDataFolder().exists()) getDataFolder().mkdirs();
+                writeFileAtomic(listingsFile, listingsYaml);
+                writeFileAtomic(tradersFile, tradersYaml);
+            } catch (IOException e) {
+                getLogger().severe("Failed to save Flea Market data: " + e.getMessage());
+            }
+        }
+    }
+
+    private void writeFileAtomic(File target, String content) throws IOException {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        java.nio.file.Files.writeString(tmp.toPath(), content, java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE
+            );
+        } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            );
+        }
+    }
+
+    private void snapshotAndWriteAsync() {
+        String[] snaps = buildYamlSnapshots();
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> writeSnapshotsToDisk(snaps[0], snaps[1]));
+    }
+
+    private void saveDataSync() {
+        if (pendingSaveTask != null) {
+            pendingSaveTask.cancel();
+            pendingSaveTask = null;
+        }
+        String[] snaps = buildYamlSnapshots();
+        writeSnapshotsToDisk(snaps[0], snaps[1]);
     }
 
     // -------------------- Utilities --------------------
