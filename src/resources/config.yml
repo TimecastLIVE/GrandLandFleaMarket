@@ -123,8 +123,9 @@ orders:
   max-amount: 100000
   max-open-orders: 50
   default-duration-days: 30
-  # 5.0 = 5% seller tax on Buy Order deliveries (matches /flea; physical /pshop stays 0%!)
-  seller-tax-percent: 5.0
+  # 5.0 = 5% non-refundable upfront listing fee paid by buyer creating/raising an order; 0% seller delivery tax!
+  listing-fee-percent: 5.0
+  seller-tax-percent: 0.0
   broadcast-new-orders: true
   broadcast-cooldown-seconds: 30
   unpack-shulker-boxes: true

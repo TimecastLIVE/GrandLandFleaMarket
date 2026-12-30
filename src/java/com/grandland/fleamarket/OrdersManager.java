@@ -99,7 +99,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     private int maxAmount = 100000;
     private int maxOpenOrders = 50;
     private int defaultDurationDays = 30;
-    private double sellerTaxPercent = 5.0;
+    private double listingFeePercent = 5.0;
+    private double sellerTaxPercent = 0.0;
     private boolean broadcastNewOrders = true;
     private int broadcastCooldownSeconds = 30;
     private boolean unpackShulkerBoxes = true;
@@ -350,6 +351,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         this.maxAmount = Math.max(1, plugin.getConfig().getInt("orders.max-amount", 100000));
         this.maxOpenOrders = Math.max(1, plugin.getConfig().getInt("orders.max-open-orders", 50));
         this.defaultDurationDays = Math.max(1, Math.min(30, plugin.getConfig().getInt("orders.default-duration-days", 30)));
+        this.listingFeePercent = Math.max(0.0, Math.min(50.0, plugin.getConfig().getDouble("orders.listing-fee-percent", 5.0)));
         this.sellerTaxPercent = Math.max(0.0, Math.min(50.0, plugin.getConfig().getDouble("orders.seller-tax-percent", 0.0)));
         this.broadcastNewOrders = plugin.getConfig().getBoolean("orders.broadcast-new-orders", true);
         this.broadcastCooldownSeconds = Math.max(0, plugin.getConfig().getInt("orders.broadcast-cooldown-seconds", 30));
@@ -1287,18 +1289,33 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             int rem = existing != null ? existing.getRemaining() : 0;
             double newEscrow = round2(rem * h.unitPrice);
             double oldEscrow = existing != null ? existing.escrow : 0.0;
-            totalCost = round2(newEscrow - oldEscrow);
-            confirmSub = totalCost > 0
-                ? "&7Additional Charge: &6" + plugin.fmtMoneyPublic(totalCost)
-                : totalCost < 0 ? "&7Refund to You: &a" + plugin.fmtMoneyPublic(-totalCost) : "&7No balance change";
+            double diff = round2(newEscrow - oldEscrow);
+            double extraFee = (diff > 0.005 && listingFeePercent > 0.0) ? round2(diff * (listingFeePercent / 100.0)) : 0.0;
+            totalCost = diff > 0.005 ? round2(diff + extraFee) : diff;
+            confirmSub = diff > 0.005
+                ? "&7Add Escrow: &6" + plugin.fmtMoneyPublic(diff)
+                    + (extraFee > 0.0 ? " &8+ &c" + plugin.fmtMoneyPublic(extraFee) + " &8(" + formatPlain(listingFeePercent) + "% fee)" : "")
+                : diff < -0.005 ? "&7Refund Escrow: &a" + plugin.fmtMoneyPublic(-diff) : "&7No balance change";
         } else {
-            totalCost = round2(h.amount * h.unitPrice);
-            confirmSub = "&7Total Escrow: &6&l" + plugin.fmtMoneyPublic(totalCost);
+            double escrow = round2(h.amount * h.unitPrice);
+            double listingFee = listingFeePercent > 0.0 ? round2(escrow * (listingFeePercent / 100.0)) : 0.0;
+            totalCost = round2(escrow + listingFee);
+            confirmSub = listingFee > 0.0
+                ? "&7Escrow: &6" + plugin.fmtMoneyPublic(escrow) + " &8+ &c" + plugin.fmtMoneyPublic(listingFee)
+                    + " &8(" + formatPlain(listingFeePercent) + "% fee) &7= &6&l" + plugin.fmtMoneyPublic(totalCost)
+                : "&7Total Escrow: &6&l" + plugin.fmtMoneyPublic(totalCost);
         }
         double bal = plugin.getEconomyPublic().getBalance(p);
-        String taxLine = sellerTaxPercent > 0.0
-            ? "&7Seller Tax: &e" + formatPlain(sellerTaxPercent) + "%"
-            : "&7Seller Tax: &a0% (Free!)";
+        String taxLine;
+        if (listingFeePercent > 0.0 && sellerTaxPercent <= 0.0) {
+            taxLine = "&7Upfront Listing Fee: &c" + formatPlain(listingFeePercent) + "% &8(non-refundable) · &a0% seller tax";
+        } else if (listingFeePercent > 0.0) {
+            taxLine = "&7Listing Fee: &c" + formatPlain(listingFeePercent) + "% upfront · &7Seller Tax: &e" + formatPlain(sellerTaxPercent) + "%";
+        } else if (sellerTaxPercent > 0.0) {
+            taxLine = "&7Seller Tax: &e" + formatPlain(sellerTaxPercent) + "%";
+        } else {
+            taxLine = "&7Fees & Tax: &a0% (Free!)";
+        }
 
         // Slot 4: Item preview WITH inline summary so player never has to look down
         ItemStack preview = template.clone();
@@ -1984,7 +2001,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             double extra = round2(totalOrdersNet - totalVendor);
             playArm(p);
             p.sendMessage(color("&8[&aOrders&8] &eHeld back &f" + totalQty + " item(s) &efrom /sellgui — Buy Orders pay &a+"
-                + plugin.fmtMoneyPublic(extra) + " &emore (after " + formatPlain(sellerTaxPercent) + "% tax)!"));
+                + plugin.fmtMoneyPublic(extra) + " &emore ("
+                + (sellerTaxPercent > 0.0 ? "after " + formatPlain(sellerTaxPercent) + "% tax" : "0% tax") + ")!"));
             final int fQty = totalQty;
             final double fVendor = round2(totalVendor);
             final double fOrders = round2(totalOrdersNet);
@@ -2251,7 +2269,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
         lore.add("&8&m------------------------");
         lore.add("&7/vendor Payout: &c" + plugin.fmtMoneyPublic(vendorTotal));
-        lore.add("&7/orders Net (" + formatPlain(sellerTaxPercent) + "% tax): &a" + plugin.fmtMoneyPublic(ordersNet));
+        lore.add("&7/orders Net (" + (sellerTaxPercent > 0.0 ? formatPlain(sellerTaxPercent) + "% tax" : "0% tax") + "): &a" + plugin.fmtMoneyPublic(ordersNet));
         lore.add("&7Extra Profit: &a&l+" + plugin.fmtMoneyPublic(extra));
 
         inv.setItem(11, uiBtn(Material.RED_CONCRETE, "&cKeep Items",
@@ -2260,7 +2278,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         inv.setItem(15, uiBtn(Material.LIME_CONCRETE, "&a&l★ Sell to Buy Orders Now!",
             Arrays.asList(
                 "&7Fills the highest-paying Buy Orders",
-                "&7Payout: &a" + plugin.fmtMoneyPublic(ordersNet) + " &8(after " + formatPlain(sellerTaxPercent) + "% tax)"
+                "&7Payout: &a" + plugin.fmtMoneyPublic(ordersNet) + " &8("
+                    + (sellerTaxPercent > 0.0 ? "after " + formatPlain(sellerTaxPercent) + "% tax" : "0% tax") + ")"
             )));
         inv.setItem(22, uiBtn(Material.ORANGE_CONCRETE, "&6Sell to /vendor Anyway",
             Collections.singletonList("&7Grants a 15s bypass and reopens /" + sourceCmd)));
@@ -2431,14 +2450,17 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             p.sendMessage(color("&cYou already have " + maxOpenOrders + " open orders."));
             return;
         }
-        double total = round2(ch.amount * ch.unitPrice);
+        double escrow = round2(ch.amount * ch.unitPrice);
+        double listingFee = listingFeePercent > 0.0 ? round2(escrow * (listingFeePercent / 100.0)) : 0.0;
+        double totalCharge = round2(escrow + listingFee);
         Economy econ = plugin.getEconomyPublic();
-        if (econ.getBalance(p) < total) {
-            p.sendMessage(color("&cInsufficient funds. Need &6" + plugin.fmtMoneyPublic(total)
+        if (econ.getBalance(p) < totalCharge) {
+            p.sendMessage(color("&cInsufficient funds. Need &6" + plugin.fmtMoneyPublic(totalCharge)
+                + (listingFee > 0.0 ? " &7(" + plugin.fmtMoneyPublic(escrow) + " escrow + " + plugin.fmtMoneyPublic(listingFee) + " fee)" : "")
                 + "&c, you have &f" + plugin.fmtMoneyPublic(econ.getBalance(p)) + "&c."));
             return;
         }
-        EconomyResponse resp = econ.withdrawPlayer(p, total);
+        EconomyResponse resp = econ.withdrawPlayer(p, totalCharge);
         if (!resp.transactionSuccess()) {
             p.sendMessage(color("&cPayment failed: " + resp.errorMessage));
             return;
@@ -2456,7 +2478,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         o.delivered = 0;
         o.collected = 0;
         o.unitPrice = round2(ch.unitPrice);
-        o.escrow = total;
+        o.escrow = escrow;
         o.createdAt = System.currentTimeMillis();
         o.expiresAt = o.createdAt + (ch.durationDays * 86_400_000L);
         orders.put(o.id, o);
@@ -2464,7 +2486,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
         p.sendMessage(color("&8[&aOrders&8] &aOrder #" + o.id + " created: &f" + o.amount + "× " + prettyItem(o.template)
-            + " &a@ &6" + plugin.fmtMoneyPublic(o.unitPrice) + "&a/ea (&6" + plugin.fmtMoneyPublic(total) + " held)."));
+            + " &a@ &6" + plugin.fmtMoneyPublic(o.unitPrice) + "&a/ea (&6" + plugin.fmtMoneyPublic(escrow) + " escrow"
+            + (listingFee > 0.0 ? " &7+ &c" + plugin.fmtMoneyPublic(listingFee) + " fee" : "") + "&a)."));
         if (broadcastNewOrders) {
             long now = System.currentTimeMillis();
             long last = lastBroadcastMs.getOrDefault(p.getUniqueId(), 0L);
@@ -2489,11 +2512,15 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         double diff = round2(newEscrow - o.escrow);
         Economy econ = plugin.getEconomyPublic();
         if (diff > 0.005) {
-            if (econ.getBalance(p) < diff) {
-                p.sendMessage(color("&cNeed &6" + plugin.fmtMoneyPublic(diff) + "&c more to raise this order."));
+            double extraFee = listingFeePercent > 0.0 ? round2(diff * (listingFeePercent / 100.0)) : 0.0;
+            double totalCharge = round2(diff + extraFee);
+            if (econ.getBalance(p) < totalCharge) {
+                p.sendMessage(color("&cNeed &6" + plugin.fmtMoneyPublic(totalCharge)
+                    + (extraFee > 0.0 ? " &7(" + plugin.fmtMoneyPublic(diff) + " escrow + " + plugin.fmtMoneyPublic(extraFee) + " fee)" : "")
+                    + "&c more to raise this order."));
                 return;
             }
-            EconomyResponse resp = econ.withdrawPlayer(p, diff);
+            EconomyResponse resp = econ.withdrawPlayer(p, totalCharge);
             if (!resp.transactionSuccess()) {
                 p.sendMessage(color("&cPayment failed: " + resp.errorMessage));
                 return;
@@ -2520,7 +2547,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
         saveOrders();
         p.sendMessage(color("&8[&aOrders&8] &eCancelled Order #" + o.id + ". Refunded &a"
-            + plugin.fmtMoneyPublic(refund) + "&e."));
+            + plugin.fmtMoneyPublic(refund) + "&e escrow"
+            + (listingFeePercent > 0.0 ? " &7(listing fee is non-refundable)" : "") + "&e."));
         if (!o.pendingItems.isEmpty()) {
             collectAllWaiting(p);
         }

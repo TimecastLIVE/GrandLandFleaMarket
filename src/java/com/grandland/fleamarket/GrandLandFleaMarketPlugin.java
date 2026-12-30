@@ -4755,7 +4755,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     double getSaleTaxPercentPublic() {
-        return saleTaxPercent;
+        return Math.min(80.0, saleTaxPercent + listingFeePercent);
     }
 
     boolean isFoundInRaidPublic(ItemStack item) {
