@@ -20,13 +20,16 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryCreativeEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.event.inventory.PrepareItemCraftEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -338,9 +341,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private static final long SHOP_PRICE_CACHE_TTL_MS = 30_000L;
+    private final Map<String, double[]> shopBuyCache = new ConcurrentHashMap<>();
+    private final Map<String, double[]> shopSellCache = new ConcurrentHashMap<>();
+
     @SuppressWarnings("unchecked")
     private double getShopUnitBuyPrice(OfflinePlayer p, ItemStack sample) {
         if (!esguiReady || sample == null || sample.getType() == Material.AIR) return -1.0;
+        String key = (p != null ? p.getUniqueId().toString() : "G") + ":" + itemSignature(sample);
+        long now = System.currentTimeMillis();
+        double[] cached = shopBuyCache.get(key);
+        if (cached != null && now < cached[1]) return cached[0];
+        double result = -1.0;
         try {
             ItemStack one = sample.clone();
             one.setAmount(1);
@@ -351,27 +363,34 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         Map<?, Double> prices = (Map<?, Double>) esguiBuyPriceGetPrices.invoke(opt.get());
                         if (prices != null && !prices.isEmpty()) {
                             for (Double val : prices.values()) {
-                                if (val != null && val > 0.0) return val;
+                                if (val != null && val > 0.0) { result = val; break; }
                             }
                         }
                     }
                 } else if (p instanceof Player online) {
                     Object res = esguiGetBuyPrice.invoke(null, online, one);
-                    if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
+                    if (res instanceof Number n && n.doubleValue() > 0.0) result = n.doubleValue();
                 }
             }
-            if (esguiGetItemBuyPriceGlobal != null) {
+            if (result <= 0.0 && esguiGetItemBuyPriceGlobal != null) {
                 Object res = esguiGetItemBuyPriceGlobal.invoke(null, one);
-                if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
+                if (res instanceof Number n && n.doubleValue() > 0.0) result = n.doubleValue();
             }
         } catch (Throwable ignored) {
         }
-        return -1.0;
+        if (shopBuyCache.size() > 2500) shopBuyCache.clear();
+        shopBuyCache.put(key, new double[]{result, now + SHOP_PRICE_CACHE_TTL_MS});
+        return result;
     }
 
     @SuppressWarnings("unchecked")
     private double getShopUnitSellPrice(OfflinePlayer p, ItemStack sample) {
         if (!esguiReady || sample == null || sample.getType() == Material.AIR) return -1.0;
+        String key = (p != null ? p.getUniqueId().toString() : "G") + ":" + itemSignature(sample);
+        long now = System.currentTimeMillis();
+        double[] cached = shopSellCache.get(key);
+        if (cached != null && now < cached[1]) return cached[0];
+        double result = -1.0;
         try {
             ItemStack one = sample.clone();
             one.setAmount(1);
@@ -381,18 +400,20 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     Map<?, Double> prices = (Map<?, Double>) esguiSellPriceGetPrices.invoke(opt.get());
                     if (prices != null && !prices.isEmpty()) {
                         for (Double val : prices.values()) {
-                            if (val != null && val > 0.0) return val;
+                            if (val != null && val > 0.0) { result = val; break; }
                         }
                     }
                 }
             }
-            if (esguiGetItemSellPriceGlobal != null) {
+            if (result <= 0.0 && esguiGetItemSellPriceGlobal != null) {
                 Object res = esguiGetItemSellPriceGlobal.invoke(null, one);
-                if (res instanceof Number n && n.doubleValue() > 0.0) return n.doubleValue();
+                if (res instanceof Number n && n.doubleValue() > 0.0) result = n.doubleValue();
             }
         } catch (Throwable ignored) {
         }
-        return -1.0;
+        if (shopSellCache.size() > 2500) shopSellCache.clear();
+        shopSellCache.put(key, new double[]{result, now + SHOP_PRICE_CACHE_TTL_MS});
+        return result;
     }
 
     private boolean setupVault() {
@@ -844,9 +865,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         if (state.myListingsOnly) {
             int cntUndercut = 0, cntBump = 0, cntOverStale = 0, cntBait = 0;
+            Map<String, AuditResult> auditCache = new HashMap<>();
             for (Listing ml : filtered) {
                 if (ml.isBundle()) continue;
-                AuditResult ar = auditListing(p, ml);
+                String aKey = itemSignature(ml.item) + ":" + round2(ml.price / Math.max(1, ml.item.getAmount()));
+                AuditResult ar = auditCache.computeIfAbsent(aKey, k -> auditListing(p, ml));
                 switch (ar.status) {
                     case UNDERCUT -> cntUndercut++;
                     case BUMP_SELL_FLOOR, BUMP_MARKET_ROSE -> cntBump++;
@@ -1218,6 +1241,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
         event.setCancelled(true);
         if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (isUiButton(p.getItemOnCursor())) p.setItemOnCursor(null);
         if (event.getClickedInventory() != top) return;
 
         int slot = event.getSlot();
@@ -3656,6 +3680,61 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     // -------------------- Utilities --------------------
+
+    private void purgeUiButtons(Player p) {
+        if (p == null || !p.isOnline()) return;
+        if (isUiButton(p.getItemOnCursor())) p.setItemOnCursor(null);
+        org.bukkit.inventory.PlayerInventory inv = p.getInventory();
+        ItemStack[] storage = inv.getStorageContents();
+        boolean changed = false;
+        for (int i = 0; i < storage.length; i++) {
+            if (isUiButton(storage[i])) { storage[i] = null; changed = true; }
+        }
+        if (changed) inv.setStorageContents(storage);
+        ItemStack[] armor = inv.getArmorContents();
+        boolean aChanged = false;
+        for (int i = 0; i < armor.length; i++) {
+            if (isUiButton(armor[i])) { armor[i] = null; aChanged = true; }
+        }
+        if (aChanged) inv.setArmorContents(armor);
+        if (isUiButton(inv.getItemInOffHand())) inv.setItemInOffHand(null);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onCreativeUiButton(InventoryCreativeEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (isUiButton(event.getCursor()) || isUiButton(event.getCurrentItem())) {
+            event.setCancelled(true);
+            event.setCursor(null);
+            Bukkit.getScheduler().runTask(this, () -> purgeUiButtons(p));
+        }
+    }
+
+    @EventHandler
+    public void onFleaClosePurge(InventoryCloseEvent event) {
+        if (!(event.getPlayer() instanceof Player p)) return;
+        if (event.getInventory().getHolder() instanceof FleaHolder) {
+            Bukkit.getScheduler().runTask(this, () -> purgeUiButtons(p));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onBlockPlaceUiButton(BlockPlaceEvent event) {
+        if (isUiButton(event.getItemInHand())) {
+            event.setCancelled(true);
+            event.getPlayer().getInventory().setItem(event.getHand(), null);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onCraftUiButton(PrepareItemCraftEvent event) {
+        for (ItemStack it : event.getInventory().getMatrix()) {
+            if (isUiButton(it)) {
+                event.getInventory().setResult(null);
+                return;
+            }
+        }
+    }
 
     private ItemStack makeButton(Material mat, String name, List<String> loreLines) {
         ItemStack it = new ItemStack(mat);
