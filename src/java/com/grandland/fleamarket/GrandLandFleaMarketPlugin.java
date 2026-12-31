@@ -408,8 +408,31 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     public static final UUID STATE_SELLER_UUID = UUID.fromString("00000000-0000-0000-0000-000000000000");
     public static final String STATE_SELLER_NAME = "State";
 
+    // External entity sellers (e.g. GrandLandCompanies): UUID -> callback receiving (buyerName, itemName, qty, gross, net)
+    @FunctionalInterface
+    public interface EntitySaleListener {
+        void onSale(UUID sellerUuid, String buyerName, String itemName, int qty, double gross, double net);
+    }
+    private final Map<UUID, EntitySaleListener> entitySaleListeners = new ConcurrentHashMap<>();
+
+    public void registerEntitySeller(UUID entityUuid, EntitySaleListener listener) {
+        if (entityUuid != null && listener != null) {
+            entitySaleListeners.put(entityUuid, listener);
+        }
+    }
+
+    public void unregisterEntitySeller(UUID entityUuid) {
+        if (entityUuid != null) {
+            entitySaleListeners.remove(entityUuid);
+        }
+    }
+
+    private boolean isVirtualSeller(UUID sellerUuid) {
+        return STATE_SELLER_UUID.equals(sellerUuid) || entitySaleListeners.containsKey(sellerUuid);
+    }
+
     private boolean hasActiveProperty(UUID owner) {
-        if (STATE_SELLER_UUID.equals(owner)) return true;
+        if (isVirtualSeller(owner)) return true;
         if (!requireProperty) return true;
         if (getServer().getPluginManager().getPlugin("GriefDefender") == null) return true;
 
@@ -1616,9 +1639,20 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double effectiveTax = isFoundInRaid(l.item) ? 0.0 : saleTaxPercent;
             double sellerGets = round2(charge * (1.0 - (effectiveTax / 100.0)));
 
-            if (!STATE_SELLER_UUID.equals(l.seller)) {
-                OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
-                economy.depositPlayer(seller, sellerGets);
+            if (STATE_SELLER_UUID.equals(l.seller)) {
+                // State proceeds return to The State
+            } else {
+                EntitySaleListener listener = entitySaleListeners.get(l.seller);
+                if (listener != null) {
+                    try {
+                        listener.onSale(l.seller, p.getName(), l.item.getType().name(), take, charge, sellerGets);
+                    } catch (Throwable t) {
+                        getLogger().warning("EntitySaleListener error: " + t.getMessage());
+                    }
+                } else {
+                    OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
+                    economy.depositPlayer(seller, sellerGets);
+                }
             }
 
             if (full) {
@@ -3232,7 +3266,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
             long graceMs = foreclosureGraceDays * 86_400_000L;
             for (UUID sellerId : activeSellers) {
-                if (STATE_SELLER_UUID.equals(sellerId)) continue;
+                if (isVirtualSeller(sellerId)) continue;
             TraderProfile prof = getProfile(sellerId);
                 if (hasActiveProperty(sellerId)) {
                     if (prof.propertyLostSinceMs != 0L) {
@@ -4355,8 +4389,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             boolean allFir = isListingFoundInRaid(l);
             double effectiveTax = allFir ? 0.0 : saleTaxPercent;
             double sellerGets = round2(l.price * (1.0 - (effectiveTax / 100.0)));
-            if (!STATE_SELLER_UUID.equals(l.seller)) {
-                economy.depositPlayer(Bukkit.getOfflinePlayer(l.seller), sellerGets);
+            if (STATE_SELLER_UUID.equals(l.seller)) {
+                // State proceeds return to The State
+            } else {
+                EntitySaleListener listener = entitySaleListeners.get(l.seller);
+                if (listener != null) {
+                    try {
+                        listener.onSale(l.seller, p.getName(), l.item.getType().name(), l.item.getAmount(), l.price, sellerGets);
+                    } catch (Throwable t) {
+                        getLogger().warning("EntitySaleListener error: " + t.getMessage());
+                    }
+                } else {
+                    economy.depositPlayer(Bukkit.getOfflinePlayer(l.seller), sellerGets);
+                }
             }
 
             listings.remove(l.id);
@@ -4737,10 +4782,21 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
      * @return number of new listing slots created (0 if merged into existing stack)
      */
     public int addStateListing(ItemStack stack, double totalPrice) {
-        if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0 || totalPrice <= 0.0) {
+        return addEntityListing(STATE_SELLER_UUID, STATE_SELLER_NAME, stack, totalPrice);
+    }
+
+    /**
+     * External hook (used by GrandLandCompanies & GrandLandQuarry) to list an ItemStack
+     * under a virtual entity seller (permanent, exempt from property checks, auto stack-merging).
+     *
+     * @return number of new listing slots created (0 if merged into existing stack)
+     */
+    public int addEntityListing(UUID entityUuid, String entityName, ItemStack stack, double totalPrice) {
+        if (entityUuid == null || entityName == null || entityName.isBlank()
+            || stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0 || totalPrice <= 0.0) {
             return 0;
         }
-        int added = addOrMergeListing(STATE_SELLER_UUID, STATE_SELLER_NAME, stack.clone(), round2(totalPrice), System.currentTimeMillis());
+        int added = addOrMergeListing(entityUuid, entityName, stack.clone(), round2(totalPrice), System.currentTimeMillis());
         saveData();
         return added;
     }
