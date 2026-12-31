@@ -4801,6 +4801,35 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return added;
     }
 
+    public List<String> getEntityListingsSummary(UUID entityUuid) {
+        List<String> out = new ArrayList<>();
+        if (entityUuid == null) return out;
+        for (Listing l : listings.values()) {
+            if (l != null && entityUuid.equals(l.seller) && l.item != null) {
+                out.add(l.id + "|" + l.item.getType().name() + "|" + l.item.getAmount() + "|" + round2(l.price) + "|" + l.createdAtMs);
+            }
+        }
+        return out;
+    }
+
+    public boolean repriceEntityListing(UUID entityUuid, long listingId, double newTotalPrice) {
+        if (entityUuid == null || newTotalPrice <= 0.0) return false;
+        Listing l = listings.get(listingId);
+        if (l == null || !entityUuid.equals(l.seller)) return false;
+        l.price = Math.max(0.01, round2(newTotalPrice));
+        saveData();
+        return true;
+    }
+
+    public ItemStack delistEntityListing(UUID entityUuid, long listingId) {
+        if (entityUuid == null) return null;
+        Listing l = listings.get(listingId);
+        if (l == null || !entityUuid.equals(l.seller)) return null;
+        listings.remove(listingId);
+        saveData();
+        return l.item != null ? l.item.clone() : null;
+    }
+
     public double getShopBuyUnitPublic(OfflinePlayer p, ItemStack sample) {
         return getShopUnitBuyPrice(p, sample);
     }
