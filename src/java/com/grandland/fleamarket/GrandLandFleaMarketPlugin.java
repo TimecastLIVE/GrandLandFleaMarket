@@ -1640,7 +1640,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double sellerGets = round2(charge * (1.0 - (effectiveTax / 100.0)));
 
             if (STATE_SELLER_UUID.equals(l.seller)) {
-                // State proceeds return to The State
+                routeStateProceedsToGov("State Quarry", "Sold " + take + "x " + l.item.getType().name() + " to " + p.getName(), sellerGets);
             } else {
                 EntitySaleListener listener = entitySaleListeners.get(l.seller);
                 if (listener != null) {
@@ -4390,7 +4390,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double effectiveTax = allFir ? 0.0 : saleTaxPercent;
             double sellerGets = round2(l.price * (1.0 - (effectiveTax / 100.0)));
             if (STATE_SELLER_UUID.equals(l.seller)) {
-                // State proceeds return to The State
+                routeStateProceedsToGov("State Quarry", "Sold " + l.item.getAmount() + "x " + l.item.getType().name() + " to " + p.getName(), sellerGets);
             } else {
                 EntitySaleListener listener = entitySaleListeners.get(l.seller);
                 if (listener != null) {
@@ -4783,6 +4783,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
      */
     public int addStateListing(ItemStack stack, double totalPrice) {
         return addEntityListing(STATE_SELLER_UUID, STATE_SELLER_NAME, stack, totalPrice);
+    }
+
+    private void routeStateProceedsToGov(String source, String detail, double amount) {
+        if (amount <= 0.0) return;
+        org.bukkit.plugin.Plugin gov = Bukkit.getPluginManager().getPlugin("GrandLandGov");
+        if (gov == null || !gov.isEnabled()) return;
+        try {
+            java.lang.reflect.Method m = gov.getClass().getMethod("depositPublicWorks", String.class, String.class, double.class);
+            m.invoke(gov, source, detail, amount);
+        } catch (Throwable ignored) {}
     }
 
     /**
