@@ -36,7 +36,11 @@ for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
   );
 }
 
-const outJar = path.join(distDir, 'GrandLandFleaMarket-1.9.21.jar');
+const pluginYml = fs.readFileSync(path.join(__dirname, 'src', 'resources', 'plugin.yml'), 'utf8');
+const versionMatch = pluginYml.match(/^version:\s*['"]?([^'"\r\n]+)['"]?/m);
+const version = versionMatch ? versionMatch[1].trim() : '1.9.23';
+
+const outJar = path.join(distDir, `GrandLandFleaMarket-${version}.jar`);
 console.log('Packaging', outJar);
 execFileSync('jar', ['cf', outJar, '-C', buildDir, '.'], { stdio: 'inherit' });
 console.log('Built:', outJar, `(${fs.statSync(outJar).size} bytes)`);

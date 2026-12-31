@@ -1037,18 +1037,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 ? new ArrayList<>(meta.getLore())
                 : new ArrayList<>();
             lore.add(color("&8&m------------------------"));
-            lore.add(color("&7Lowest Price: &a&l" + formatMoney(minUnit) + "/ea"
-                + (cheapest.item.getAmount() > 1 ? (" &8(" + formatMoney(cheapest.price) + " for " + cheapest.item.getAmount() + ")") : "")));
+            if (maxUnit > minUnit + 0.005) {
+                lore.add(color("&7Price: &a&l" + formatMoney(minUnit) + "/ea"
+                    + " &8(up to " + formatMoney(maxUnit) + "/ea)"));
+            } else {
+                lore.add(color("&7Price: &a&l" + formatMoney(minUnit) + "/ea"
+                    + (cheapest.item.getAmount() > 1 ? (" &8(" + formatMoney(cheapest.price) + " / " + cheapest.item.getAmount() + "x)") : "")));
+            }
+            lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalItems)
+                + " &8(" + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
             double shopBuyUnit = getShopUnitBuyPrice(viewer, cheapest.item);
             if (shopBuyUnit > 0.0) {
                 lore.add(color(formatShopCompareLine(minUnit, shopBuyUnit)));
             }
-            if (maxUnit > minUnit + 0.005) {
-                lore.add(color("&7Price Range: &e" + formatMoney(minUnit) + " &7– &e" + formatMoney(maxUnit) + "/ea"));
-            }
-            lore.add(color("&7Available: &b&l" + String.format(Locale.US, "%,d", totalItems)
-                + (totalItems == 1 ? " item" : " items")
-                + " &8(" + uniqueSellers.size() + (uniqueSellers.size() == 1 ? " seller)" : " sellers)")));
             if (demandTracker != null && demandTracker.isPlainDemandItem(cheapest.item)) {
                 DemandTracker.DemandSummary ds = demandTracker.getSummary(cheapest.item.getType());
                 if (ds != null && ds.totalEvents >= demandTracker.getMinEvents()) {
@@ -1131,8 +1132,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             } else {
                 lore.add(color("&7Price: &a&l" + formatMoney(next.price)
                     + (next.item.getAmount() > 1 ? (" &8(" + formatMoney(unitPrice) + "/ea)") : "")));
-                if (!myListingsOnly && group.size() > 1) {
-                    lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalStock)));
+                if (!myListingsOnly) {
+                    lore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", Math.max(1, totalStock))));
                 }
             }
             double shopBuyUnit = getShopUnitBuyPrice(viewer, next.item);
