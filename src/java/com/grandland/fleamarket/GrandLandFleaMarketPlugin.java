@@ -405,7 +405,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Property Ownership Check (GriefDefender) --------------------
 
+    public static final UUID STATE_SELLER_UUID = UUID.fromString("00000000-0000-0000-0000-000000000000");
+    public static final String STATE_SELLER_NAME = "State";
+
     private boolean hasActiveProperty(UUID owner) {
+        if (STATE_SELLER_UUID.equals(owner)) return true;
         if (!requireProperty) return true;
         if (getServer().getPluginManager().getPlugin("GriefDefender") == null) return true;
 
@@ -1612,8 +1616,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double effectiveTax = isFoundInRaid(l.item) ? 0.0 : saleTaxPercent;
             double sellerGets = round2(charge * (1.0 - (effectiveTax / 100.0)));
 
-            OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
-            economy.depositPlayer(seller, sellerGets);
+            if (!STATE_SELLER_UUID.equals(l.seller)) {
+                OfflinePlayer seller = Bukkit.getOfflinePlayer(l.seller);
+                economy.depositPlayer(seller, sellerGets);
+            }
 
             if (full) {
                 listings.remove(l.id);
@@ -3226,7 +3232,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
             long graceMs = foreclosureGraceDays * 86_400_000L;
             for (UUID sellerId : activeSellers) {
-                TraderProfile prof = getProfile(sellerId);
+                if (STATE_SELLER_UUID.equals(sellerId)) continue;
+            TraderProfile prof = getProfile(sellerId);
                 if (hasActiveProperty(sellerId)) {
                     if (prof.propertyLostSinceMs != 0L) {
                         prof.propertyLostSinceMs = 0L;
@@ -4348,7 +4355,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             boolean allFir = isListingFoundInRaid(l);
             double effectiveTax = allFir ? 0.0 : saleTaxPercent;
             double sellerGets = round2(l.price * (1.0 - (effectiveTax / 100.0)));
-            economy.depositPlayer(Bukkit.getOfflinePlayer(l.seller), sellerGets);
+            if (!STATE_SELLER_UUID.equals(l.seller)) {
+                economy.depositPlayer(Bukkit.getOfflinePlayer(l.seller), sellerGets);
+            }
 
             listings.remove(l.id);
             TraderProfile prof = getProfile(l.seller);
@@ -4704,11 +4713,39 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return economy;
     }
 
-    double getShopSellUnitPublic(OfflinePlayer p, ItemStack sample) {
+    public double getShopSellUnitPublic(OfflinePlayer p, ItemStack sample) {
         return getShopUnitSellPrice(p, sample);
     }
 
-    double getShopBuyUnitPublic(OfflinePlayer p, ItemStack sample) {
+    /**
+     * External hook (used by GrandLandQuarry) to auto-deliver a picked-up ItemStack
+     * directly to the highest-paying matching open Buy Order(s).
+     *
+     * @return double[]{deliveredQty, totalPaidNet}
+     */
+    public double[] deliverQuarryItemToBestOrder(Player seller, ItemStack stack) {
+        if (ordersManager == null) {
+            return new double[]{0.0, 0.0};
+        }
+        return ordersManager.deliverExternalItem(seller, stack);
+    }
+
+    /**
+     * External hook (used by GrandLandQuarry) to list a quarry-supplied ItemStack
+     * under the permanent "State" seller with automatic stack merging and zero fees.
+     *
+     * @return number of new listing slots created (0 if merged into existing stack)
+     */
+    public int addStateListing(ItemStack stack, double totalPrice) {
+        if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0 || totalPrice <= 0.0) {
+            return 0;
+        }
+        int added = addOrMergeListing(STATE_SELLER_UUID, STATE_SELLER_NAME, stack.clone(), round2(totalPrice), System.currentTimeMillis());
+        saveData();
+        return added;
+    }
+
+    public double getShopBuyUnitPublic(OfflinePlayer p, ItemStack sample) {
         return getShopUnitBuyPrice(p, sample);
     }
 

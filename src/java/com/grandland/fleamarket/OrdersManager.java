@@ -2751,6 +2751,47 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
     }
 
+    /**
+     * External hook (used by GrandLandQuarry) to immediately deliver a picked-up ItemStack
+     * into the highest-paying matching open Buy Order(s) not owned by the seller.
+     *
+     * @return double[]{deliveredQty, totalPaidNet}
+     */
+    public double[] deliverExternalItem(Player seller, ItemStack incoming) {
+        if (!enabled || seller == null || incoming == null || incoming.getType() == Material.AIR || incoming.getAmount() <= 0) {
+            return new double[]{0.0, 0.0};
+        }
+        List<BuyOrder> candidates = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(seller.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, incoming)) {
+                candidates.add(o);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return new double[]{0.0, 0.0};
+        }
+        candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+
+        int remaining = incoming.getAmount();
+        int delivered = 0;
+        double paid = 0.0;
+        for (BuyOrder o : candidates) {
+            if (remaining <= 0) break;
+            int take = Math.min(remaining, o.getRemaining());
+            if (take <= 0) continue;
+            ItemStack chunk = incoming.clone();
+            chunk.setAmount(take);
+            List<ItemStack> accepted = Collections.singletonList(chunk);
+            paid = round2(paid + settleDelivery(seller, o, take, accepted));
+            delivered += take;
+            remaining -= take;
+        }
+        if (delivered > 0) {
+            saveOrders();
+        }
+        return new double[]{delivered, paid};
+    }
+
     private double settleDelivery(Player seller, BuyOrder o, int qty, List<ItemStack> accepted) {
         double gross = round2(Math.min(o.escrow, qty * o.unitPrice));
         double tax = round2(gross * (sellerTaxPercent / 100.0));
