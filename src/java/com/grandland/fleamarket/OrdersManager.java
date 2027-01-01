@@ -2483,6 +2483,11 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         o.expiresAt = o.createdAt + (ch.durationDays * 86_400_000L);
         orders.put(o.id, o);
         saveOrders();
+        if (listingFee > 0.0) {
+            plugin.recordActivityReport(p.getUniqueId(), p.getName(), "order", "listing_fee",
+                "Buy Orders", prettyItem(o.template), o.amount, -listingFee, escrow, listingFee,
+                "Order #" + o.id + " upfront listing fee");
+        }
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
         p.sendMessage(color("&8[&aOrders&8] &aOrder #" + o.id + " created: &f" + o.amount + "× " + prettyItem(o.template)
@@ -2524,6 +2529,11 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             if (!resp.transactionSuccess()) {
                 p.sendMessage(color("&cPayment failed: " + resp.errorMessage));
                 return;
+            }
+            if (extraFee > 0.0) {
+                plugin.recordActivityReport(p.getUniqueId(), p.getName(), "order", "listing_fee",
+                    "Buy Orders", prettyItem(o.template), o.amount, -extraFee, diff, extraFee,
+                    "Order #" + o.id + " raise fee");
             }
         } else if (diff < -0.005) {
             econ.depositPlayer(p, -diff);

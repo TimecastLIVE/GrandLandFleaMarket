@@ -717,6 +717,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 }
                 economy.withdrawPlayer(p, fee);
                 feePaid = fee;
+                recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                    "Flea Market", friendlyItemName(hand), hand.getAmount(), -feePaid, price, feePaid,
+                    "Upfront listing fee (" + formatPercent(effFeePct) + ")");
             }
         }
 
@@ -2448,6 +2451,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
 
         saveData();
+        if (totalFeesPaid > 0.0) {
+            recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                "Flea Market", "Bulk Batch", listedCount, -totalFeesPaid, totalListed, totalFeesPaid,
+                "Upfront bulk listing fees");
+        }
         p.closeInventory();
         if (listedCount > 0) {
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
