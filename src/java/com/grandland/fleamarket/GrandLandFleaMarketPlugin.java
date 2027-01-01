@@ -1458,6 +1458,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         ItemStack filler = makeButton(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
         for (int i = 0; i < 27; i++) gui.setItem(i, filler);
 
+        Map<String, Integer> sellerCounts = new LinkedHashMap<>();
+        for (Listing cand : activePool) {
+            sellerCounts.merge(cand.sellerName, cand.item.getAmount(), Integer::sum);
+        }
+
         // Center Item Preview (slot 4)
         ItemStack preview = sample.item.clone();
         preview.setAmount(1);
@@ -1471,22 +1476,37 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 plore.add(color(formatShopCompareLine(unitPrice, shopBuy)));
             }
             plore.add(color("&7In Stock: &b&l" + String.format(Locale.US, "%,d", totalAvail)));
+            if (sellerCounts.size() == 1) {
+                plore.add(color("&7Seller: &e" + sample.sellerName + " &8(&6\u2605 Rep " + getRepLevel(sample.seller) + "&8)"));
+            } else {
+                plore.add(color("&7Next Seller: &e" + sample.sellerName + " &8(&6\u2605 Rep " + getRepLevel(sample.seller) + "&8)"));
+                plore.add(color("&7Pool Sellers (&f" + sellerCounts.size() + "&7):"));
+                int shown = 0;
+                for (Map.Entry<String, Integer> se : sellerCounts.entrySet()) {
+                    if (shown >= 5) {
+                        plore.add(color("  &8... +" + (sellerCounts.size() - shown) + " more"));
+                        break;
+                    }
+                    plore.add(color("  &8\u2022 &e" + se.getKey() + " &7(\u00d7" + String.format(Locale.US, "%,d", se.getValue()) + ")"));
+                    shown++;
+                }
+            }
             pm.setLore(plore);
             preview.setItemMeta(pm);
         }
         gui.setItem(4, preview);
 
         // Quantity Preset Buttons (Row 2: slots 10..16)
-        addBuyOption(gui, holder, 10, 1, Material.LIME_STAINED_GLASS_PANE, unitPrice);
-        if (totalAvail >= 8) addBuyOption(gui, holder, 11, 8, Material.LIME_STAINED_GLASS_PANE, unitPrice);
-        if (totalAvail >= 16) addBuyOption(gui, holder, 12, 16, Material.LIME_STAINED_GLASS_PANE, unitPrice);
-        if (totalAvail >= 32) addBuyOption(gui, holder, 13, 32, Material.LIME_STAINED_GLASS_PANE, unitPrice);
+        addBuyOption(gui, holder, 10, 1, Material.LIME_STAINED_GLASS_PANE, unitPrice, activePool);
+        if (totalAvail >= 8) addBuyOption(gui, holder, 11, 8, Material.LIME_STAINED_GLASS_PANE, unitPrice, activePool);
+        if (totalAvail >= 16) addBuyOption(gui, holder, 12, 16, Material.LIME_STAINED_GLASS_PANE, unitPrice, activePool);
+        if (totalAvail >= 32) addBuyOption(gui, holder, 13, 32, Material.LIME_STAINED_GLASS_PANE, unitPrice, activePool);
 
         int stackAmt = Math.min(maxStack, totalAvail);
         if (stackAmt > 1 && stackAmt != 8 && stackAmt != 16 && stackAmt != 32) {
-            addBuyOption(gui, holder, 14, stackAmt, Material.EMERALD_BLOCK, unitPrice);
+            addBuyOption(gui, holder, 14, stackAmt, Material.EMERALD_BLOCK, unitPrice, activePool);
         } else if (totalAvail >= maxStack) {
-            addBuyOption(gui, holder, 14, maxStack, Material.EMERALD_BLOCK, unitPrice);
+            addBuyOption(gui, holder, 14, maxStack, Material.EMERALD_BLOCK, unitPrice, activePool);
         }
 
         // Custom Quantity Button (slot 16)
@@ -1528,16 +1548,39 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         p.openInventory(gui);
     }
 
-    private void addBuyOption(Inventory gui, BuyPickerHolder holder, int slot, int qty, Material mat, double unitPrice) {
+    private void addBuyOption(Inventory gui, BuyPickerHolder holder, int slot, int qty, Material mat, double unitPrice, List<Listing> activePool) {
         double est = round2(unitPrice * qty);
         holder.slotToQty.put(slot, qty);
-        ItemStack btn = makeButton(mat,
-            "&a&lBuy " + qty + "x",
-            Arrays.asList(
-                "&7Total Cost: &a" + formatMoney(est),
-                "&7Unit Price: &f" + formatMoney(unitPrice) + "/ea",
-                "&eClick to purchase!"
-            ));
+        Map<String, Integer> fill = new LinkedHashMap<>();
+        int rem = qty;
+        for (Listing cand : activePool) {
+            if (rem <= 0) break;
+            int take = Math.min(rem, cand.item.getAmount());
+            if (take <= 0) continue;
+            fill.merge(cand.sellerName, take, Integer::sum);
+            rem -= take;
+        }
+        List<String> lore = new ArrayList<>();
+        lore.add("&7Total Cost: &a" + formatMoney(est));
+        lore.add("&7Unit Price: &f" + formatMoney(unitPrice) + "/ea");
+        if (fill.size() == 1) {
+            lore.add("&7Seller: &e" + fill.keySet().iterator().next());
+        } else if (fill.size() > 1) {
+            StringBuilder sb = new StringBuilder("&7Sellers: ");
+            int shown = 0;
+            for (Map.Entry<String, Integer> fe : fill.entrySet()) {
+                if (shown >= 3) {
+                    sb.append("&8, +").append(fill.size() - shown).append(" more");
+                    break;
+                }
+                if (shown > 0) sb.append("&8, ");
+                sb.append("&e").append(fe.getKey()).append(" &7(\u00d7").append(fe.getValue()).append(")");
+                shown++;
+            }
+            lore.add(sb.toString());
+        }
+        lore.add("&eClick to purchase!");
+        ItemStack btn = makeButton(mat, "&a&lBuy " + qty + "x", lore);
         btn.setAmount(Math.min(64, Math.max(1, qty)));
         gui.setItem(slot, btn);
     }
