@@ -3109,6 +3109,19 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
 
+        // 2b. Above live /shop Buy -> pull down to discount% under /shop Buy (safely above /sell floor)
+        double shopBuyUnitCheck = getShopUnitBuyPrice(p, l.item);
+        if (shopBuyUnitCheck > 0.0 && curUnit > shopBuyUnitCheck + 0.009) {
+            double durMultCheck = (!hasAnyEnchantments(l.item)) ? getUnenchantedDurabilityMultiplier(l.item) : 1.0;
+            double underShopUnit = shopBuyUnitCheck * (1.0 - (shopDiscountPercent / 100.0)) * durMultCheck;
+            if (safeFloorUnit > 0.0) underShopUnit = Math.max(underShopUnit, safeFloorUnit);
+            double targetTotal = round2(underShopUnit * qty);
+            if (targetTotal > 0.0 && targetTotal < l.price - 0.009) {
+                return new AuditResult(AuditStatus.OVERPRICED, targetTotal, shopBuyUnitCheck,
+                    "Above /shop Buy (" + formatMoney(shopBuyUnitCheck) + "/ea)");
+            }
+        }
+
         // 3. Undercut vs real supply-share market low (with >50% extreme-drop guard)
         if (lowestOther > 0.0 && curUnit > lowestOther + 0.009) {
             double target = calculateAutoPrice(p, l.item).price;
