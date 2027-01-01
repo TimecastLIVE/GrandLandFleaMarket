@@ -2481,7 +2481,23 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             if (e != null && e.item != null && e.item.getType() != Material.AIR) totalBatchQty += e.item.getAmount();
         }
         int leftoverQty = Math.max(0, totalBatchQty - totalOrderQty);
-        gui.setItem(11, makeButton(Material.EMERALD_BLOCK,
+        gui.setItem(11, makeButton(Material.GOLD_BLOCK,
+            "&e&lList on /flea Anyway",
+            Arrays.asList(
+                "&7Skips open Buy Orders and lists",
+                "&7your batch normally on /flea.",
+                "&eClick to confirm listing on /flea"
+            )));
+
+        gui.setItem(13, makeButton(Material.NETHER_STAR,
+            "&b&lOpen Buy Order Match!",
+            Arrays.asList(
+                "&7Players already want &f" + totalOrderQty + "x &7of your batch!",
+                "&7Instant cash: &a" + formatMoney(totalOrderPay) + " &8(0% seller fee)",
+                "&7Listing on /flea charges &c" + formatPercent(listingFeePercent) + " &7upfront & waits."
+            )));
+
+        gui.setItem(15, makeButton(Material.EMERALD_BLOCK,
             leftoverQty > 0
                 ? "&a&l\u2714 Fill /orders & List Rest"
                 : "&a&l\u2714 Sell " + totalOrderQty + "x to Open /orders",
@@ -2496,22 +2512,6 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     "&7Seller Fee: &a0% &8(skip /flea listing fee!)",
                     "&eClick to fill matching /orders now!"
                 )));
-
-        gui.setItem(13, makeButton(Material.NETHER_STAR,
-            "&b&lOpen Buy Order Match!",
-            Arrays.asList(
-                "&7Players already want &f" + totalOrderQty + "x &7of your batch!",
-                "&7Instant cash: &a" + formatMoney(totalOrderPay) + " &8(0% seller fee)",
-                "&7Listing on /flea charges &c" + formatPercent(listingFeePercent) + " &7upfront & waits."
-            )));
-
-        gui.setItem(15, makeButton(Material.GOLD_BLOCK,
-            "&e&lList on /flea Anyway",
-            Arrays.asList(
-                "&7Skips open Buy Orders and lists",
-                "&7your batch normally on /flea.",
-                "&eClick to confirm listing on /flea"
-            )));
 
         gui.setItem(22, makeButton(Material.ARROW, "&7\u2190 Back to Review",
             Collections.singletonList("&7Adjust prices or edit your batch")));
@@ -2529,7 +2529,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         if (event.getClickedInventory() != top) return;
 
         int slot = event.getSlot();
-        if (slot == 11 && ordersManager != null) {
+        if (slot == 15 && ordersManager != null) {
             holder.consumed = true;
             int filledItems = 0;
             double filledPay = 0.0;
@@ -2567,7 +2567,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
             return;
         }
-        if (slot == 15) {
+        if (slot == 11) {
             holder.consumed = true;
             List<ReviewEntry> batch = new ArrayList<>(holder.entries);
             holder.entries.clear();
