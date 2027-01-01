@@ -2752,6 +2752,42 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     }
 
     /**
+     * Read-only preview of matching open Buy Orders for an incoming item stack.
+     *
+     * @return double[]{matchedQty, totalPaidNet, bestUnitPrice}
+     */
+    public double[] previewExternalItem(Player seller, ItemStack incoming) {
+        if (!enabled || seller == null || incoming == null || incoming.getType() == Material.AIR || incoming.getAmount() <= 0) {
+            return new double[]{0.0, 0.0, 0.0};
+        }
+        List<BuyOrder> candidates = new ArrayList<>();
+        for (BuyOrder o : orders.values()) {
+            if (!o.ownerUuid.equals(seller.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, incoming)) {
+                candidates.add(o);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return new double[]{0.0, 0.0, 0.0};
+        }
+        candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
+
+        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
+        int remaining = incoming.getAmount();
+        int matched = 0;
+        double totalNet = 0.0;
+        double bestUnit = candidates.get(0).unitPrice;
+        for (BuyOrder o : candidates) {
+            if (remaining <= 0) break;
+            int take = Math.min(remaining, o.getRemaining());
+            if (take <= 0) continue;
+            totalNet += take * o.unitPrice * taxMult;
+            matched += take;
+            remaining -= take;
+        }
+        return new double[]{matched, round2(totalNet), bestUnit};
+    }
+
+    /**
      * External hook (used by GrandLandQuarry) to immediately deliver a picked-up ItemStack
      * into the highest-paying matching open Buy Order(s) not owned by the seller.
      *
