@@ -23,8 +23,10 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -1466,7 +1468,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         h.inv = inv;
 
         ItemStack bar = uiBtn(Material.BLACK_STAINED_GLASS_PANE, " ", Collections.emptyList());
-        for (int i = 36; i < 45; i++) inv.setItem(i, bar);
+        for (int i = 36; i < 53; i++) inv.setItem(i, bar);
 
         inv.setItem(45, uiBtn(Material.OAK_DOOR, "&c← Cancel", Collections.singletonList("&7Returns any placed items")));
         inv.setItem(47, uiBtn(Material.HOPPER, "&bAdd Matching From Inventory",
@@ -1479,6 +1481,17 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 "&7Extra items are safely returned")));
         ItemStack preview = o.template.clone();
         preview.setAmount(1);
+        ItemMeta pMeta = preview.getItemMeta();
+        if (pMeta != null) {
+            List<String> pLore = pMeta.hasLore() && pMeta.getLore() != null
+                ? new ArrayList<>(pMeta.getLore())
+                : new ArrayList<>();
+            pLore.add(color("&8&m------------------------"));
+            pLore.add(color("&eOrder Template Preview &8(Do not place here)"));
+            pMeta.setLore(pLore);
+            pMeta.getPersistentDataContainer().set(orderUiKey, PersistentDataType.BYTE, (byte) 1);
+            preview.setItemMeta(pMeta);
+        }
         inv.setItem(53, preview);
 
         p.openInventory(inv);
@@ -1806,6 +1819,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
 
         if (holder instanceof OrderDeliverHolder dh) {
+            if (event.getClick() == ClickType.DOUBLE_CLICK || event.getAction() == InventoryAction.COLLECT_TO_CURSOR) {
+                event.setCancelled(true);
+                return;
+            }
             int raw = event.getRawSlot();
             if (raw >= 36 && raw < 54) {
                 event.setCancelled(true);
@@ -1906,6 +1923,41 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
                 }
                 playClick(p);
                 p.closeInventory();
+            }
+        }
+    }
+
+    private static boolean isOrdersGuiHolder(InventoryHolder h) {
+        return h instanceof OrdersBoardHolder
+            || h instanceof MyOrdersHolder
+            || h instanceof OrderCatalogHolder
+            || h instanceof OrderCreateHolder
+            || h instanceof OrderDeliverHolder
+            || h instanceof OrderSellConfirmHolder
+            || h instanceof SellInterceptHolder
+            || h instanceof FleaDemandInterceptHolder;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInventoryDrag(InventoryDragEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (top == null) return;
+        InventoryHolder holder = top.getHolder();
+        if (!isOrdersGuiHolder(holder)) return;
+        if (holder instanceof OrderDeliverHolder) {
+            for (int raw : event.getRawSlots()) {
+                if (raw >= 36 && raw < 54) {
+                    event.setCancelled(true);
+                    return;
+                }
+            }
+            return;
+        }
+        int topSize = top.getSize();
+        for (int raw : event.getRawSlots()) {
+            if (raw >= 0 && raw < topSize) {
+                event.setCancelled(true);
+                return;
             }
         }
     }
@@ -2374,9 +2426,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (!(event.getPlayer() instanceof Player p)) return;
         if (event.getInventory().getHolder() instanceof OrderDeliverHolder dh && !dh.consumed) {
             dh.consumed = true;
-            for (int i = 0; i < DELIVER_SLOTS; i++) {
+            for (int i = 0; i < event.getInventory().getSize(); i++) {
                 ItemStack it = event.getInventory().getItem(i);
                 if (it != null && it.getType() != Material.AIR && !isOrderUi(it)) {
+                    event.getInventory().setItem(i, null);
                     plugin.returnItemSafelyPublic(p, it);
                     event.getInventory().setItem(i, null);
                 }
@@ -2778,9 +2831,12 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (!enabled || seller == null || incoming == null || incoming.getType() == Material.AIR || incoming.getAmount() <= 0) {
             return new double[]{0.0, 0.0, 0.0};
         }
+        double shopSell = plugin.getShopSellUnitPublic(seller, incoming);
+        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
         List<BuyOrder> candidates = new ArrayList<>();
         for (BuyOrder o : orders.values()) {
             if (!o.ownerUuid.equals(seller.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, incoming)) {
+                if (shopSell > 0.0 && round2(o.unitPrice * taxMult) <= shopSell + 0.005) continue;
                 candidates.add(o);
             }
         }
@@ -2789,7 +2845,6 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
         candidates.sort(Comparator.comparingDouble((BuyOrder o) -> o.unitPrice).reversed());
 
-        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
         int remaining = incoming.getAmount();
         int matched = 0;
         double totalNet = 0.0;
@@ -2815,9 +2870,12 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         if (!enabled || seller == null || incoming == null || incoming.getType() == Material.AIR || incoming.getAmount() <= 0) {
             return new double[]{0.0, 0.0};
         }
+        double shopSell = plugin.getShopSellUnitPublic(seller, incoming);
+        double taxMult = 1.0 - (sellerTaxPercent / 100.0);
         List<BuyOrder> candidates = new ArrayList<>();
         for (BuyOrder o : orders.values()) {
             if (!o.ownerUuid.equals(seller.getUniqueId()) && o.getRemaining() > 0 && matchesOrderTemplate(o, incoming)) {
+                if (shopSell > 0.0 && round2(o.unitPrice * taxMult) <= shopSell + 0.005) continue;
                 candidates.add(o);
             }
         }

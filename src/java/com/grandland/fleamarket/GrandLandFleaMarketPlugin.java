@@ -21,6 +21,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
@@ -715,7 +716,11 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.sendMessage(color("&8[&6Flea Market&8] &cYou need &e" + formatMoney(fee) + " &cfor the non-refundable " + formatPercent(effFeePct) + " listing fee."));
                     return;
                 }
-                economy.withdrawPlayer(p, fee);
+                EconomyResponse feeResp = economy.withdrawPlayer(p, fee);
+                if (!feeResp.transactionSuccess()) {
+                    p.sendMessage(color("&8[&6Flea Market&8] &cFee payment failed: " + feeResp.errorMessage));
+                    return;
+                }
                 feePaid = fee;
                 recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
                     "Flea Market", friendlyItemName(hand), hand.getAmount(), -feePaid, price, feePaid,
@@ -1759,6 +1764,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             } else {
                 l.item.setAmount(l.item.getAmount() - take);
                 l.price = Math.max(0.01, round2(l.price - charge));
+                l.highestFeeBasisPrice = Math.max(l.price, round2(l.highestFeeBasisPrice - charge));
             }
 
             TraderProfile prof = getProfile(l.seller);
@@ -2441,7 +2447,12 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     continue;
                 }
                 if (fee > 0.0) {
-                    economy.withdrawPlayer(p, fee);
+                    EconomyResponse feeResp = economy.withdrawPlayer(p, fee);
+                    if (!feeResp.transactionSuccess()) {
+                        returnItemSafely(p, e.item);
+                        returnedCount++;
+                        continue;
+                    }
                     totalFeesPaid = round2(totalFeesPaid + fee);
                 }
             }
@@ -3163,14 +3174,46 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                                 + formatMoney(minPrice) + " &cand &e" + formatMoney(maxPrice) + " &c(or &fcancel&c):"));
                             return;
                         }
+                        double newPrice = round2(parsed);
+                        double basis = Math.max(l.price, l.highestFeeBasisPrice);
+                        double diffFee = 0.0;
+                        if (newPrice > basis + 0.005) {
+                            double effFeePct = l.isBundle()
+                                ? effectiveListingFeePercentForBundle(l.bundleItems)
+                                : effectiveListingFeePercent(l.item);
+                            if (effFeePct > 0.0) {
+                                diffFee = round2((newPrice - basis) * (effFeePct / 100.0));
+                                if (diffFee > 0.0) {
+                                    if (!economy.has(p, diffFee)) {
+                                        pendingListingEdits.put(p.getUniqueId(), editPend);
+                                        p.sendMessage(color("&8[&6Flea Market&8] &cRaising price requires &e" + formatMoney(diffFee)
+                                            + " &cfor the " + formatPercent(effFeePct) + " listing fee difference (or type &fcancel&c):"));
+                                        return;
+                                    }
+                                    EconomyResponse feeResp = economy.withdrawPlayer(p, diffFee);
+                                    if (!feeResp.transactionSuccess()) {
+                                        pendingListingEdits.put(p.getUniqueId(), editPend);
+                                        p.sendMessage(color("&8[&6Flea Market&8] &cFee payment failed: " + feeResp.errorMessage));
+                                        return;
+                                    }
+                                    recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                                        "Flea Market", friendlyItemName(l.item), l.item.getAmount(), -diffFee, newPrice, diffFee,
+                                        "Reprice listing fee difference (" + formatPercent(effFeePct) + ")");
+                                }
+                            }
+                        }
                         double oldPrice = l.price;
-                        l.price = round2(parsed);
+                        l.price = newPrice;
+                        if (newPrice > l.highestFeeBasisPrice) {
+                            l.highestFeeBasisPrice = newPrice;
+                        }
                         l.createdAtMs = System.currentTimeMillis();
                         saveData();
                         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+                        String feeNote = diffFee > 0.0 ? " &7(Fee: &c-" + formatMoney(diffFee) + "&7)" : "";
                         p.sendMessage(color("&8[&6Flea Market&8] &aUpdated &f" + l.item.getAmount() + "x "
                             + friendlyItemName(l.item) + " &afrom &7" + formatMoney(oldPrice)
-                            + " &a\u2192 &e" + formatMoney(l.price) + "&a!"));
+                            + " &a\u2192 &e" + formatMoney(l.price) + feeNote + "&a!"));
                     }
                 }
                 openMarketGui(p, editPend.returnState);
@@ -3212,8 +3255,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         return;
                     }
                     if (fee > 0.0) {
-                        economy.withdrawPlayer(p, fee);
+                        EconomyResponse feeResp = economy.withdrawPlayer(p, fee);
+                        if (!feeResp.transactionSuccess()) {
+                            pendingSetPrices.put(p.getUniqueId(), setPend);
+                            p.sendMessage(color("&8[&6Flea Market&8] &cFee payment failed: " + feeResp.errorMessage));
+                            return;
+                        }
                         feePaid = fee;
+                        recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                            "Flea Market", setPend.title + " (Bundle)", setPend.items.size(), -feePaid, round2(parsed), feePaid,
+                            "Upfront set listing fee (" + formatPercent(effFeePct) + ")");
                     }
                 }
                 long id = nextListingId++;
@@ -3512,6 +3563,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     private void repriceUndercutAndStaleListings(Player p, GuiState st) {
         int downCount = 0;
         int upCount = 0;
+        double totalRepriceFee = 0.0;
         List<String> skippedNames = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (Listing l : listings.values()) {
@@ -3524,18 +3576,42 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
             if (ar.suggestedTotal >= minPrice && ar.suggestedTotal <= maxPrice
                     && Math.abs(ar.suggestedTotal - l.price) >= 0.01) {
-                if (ar.suggestedTotal > l.price) upCount++;
+                double newPrice = round2(ar.suggestedTotal);
+                double basis = Math.max(l.price, l.highestFeeBasisPrice);
+                if (newPrice > basis + 0.005) {
+                    double effFeePct = effectiveListingFeePercent(l.item);
+                    if (effFeePct > 0.0) {
+                        double diffFee = round2((newPrice - basis) * (effFeePct / 100.0));
+                        if (diffFee > 0.0) {
+                            if (!economy.has(p, diffFee) || !economy.withdrawPlayer(p, diffFee).transactionSuccess()) {
+                                skippedNames.add(l.item.getAmount() + "x " + friendlyItemName(l.item) + " (need " + formatMoney(diffFee) + " fee)");
+                                continue;
+                            }
+                            totalRepriceFee = round2(totalRepriceFee + diffFee);
+                        }
+                    }
+                }
+                if (newPrice > l.price) upCount++;
                 else downCount++;
-                l.price = round2(ar.suggestedTotal);
+                l.price = newPrice;
+                if (newPrice > l.highestFeeBasisPrice) {
+                    l.highestFeeBasisPrice = newPrice;
+                }
                 l.createdAtMs = now;
             }
         }
         int totalChanged = downCount + upCount;
         if (totalChanged > 0) {
             saveData();
+            if (totalRepriceFee > 0.0) {
+                recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                    "Flea Market", "Auto-Reprice Bump", upCount, -totalRepriceFee, 0.0, totalRepriceFee,
+                    "Incremental listing fee on upward reprice");
+            }
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+            String feeNote = totalRepriceFee > 0.0 ? " &7(Upward Fee: &c-" + formatMoney(totalRepriceFee) + "&7)" : "";
             p.sendMessage(color("&8[&6Flea Market&8] &aUpdated &e" + totalChanged + " &alisting(s) &8("
-                + downCount + " matched/lowered, &a" + upCount + " bumped up \u25B2&8)!"));
+                + downCount + " matched/lowered, &a" + upCount + " bumped up \u25B2&8)" + feeNote + "!"));
         } else if (skippedNames.isEmpty()) {
             p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
             p.sendMessage(color("&8[&6Flea Market&8] &7All of your listings are already competitively priced!"));
@@ -3789,16 +3865,18 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                             }
                             if (cleanBundle.isEmpty()) cleanBundle = null;
                         }
+                        double loadedPrice = c.getDouble("price", 1.0);
                         Listing l = new Listing(
                             id,
                             UUID.fromString(c.getString("seller", "")),
                             c.getString("seller-name", "Unknown"),
                             item,
-                            c.getDouble("price", 1.0),
+                            loadedPrice,
                             c.getLong("created-at", System.currentTimeMillis()),
                             cleanBundle,
                             bTitle
                         );
+                        l.highestFeeBasisPrice = Math.max(loadedPrice, c.getDouble("highest-fee-basis", loadedPrice));
                         listings.put(id, l);
                         if (id >= nextListingId) nextListingId = id + 1;
                     } catch (Exception ignored) {
@@ -3872,6 +3950,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (add > 0 && round2(l.price + addPrice) <= maxPrice) {
                     l.item.setAmount(l.item.getAmount() + add);
                     l.price = round2(l.price + addPrice);
+                    l.highestFeeBasisPrice = Math.max(l.price, round2(l.highestFeeBasisPrice + addPrice));
                     remaining -= add;
                     remainingPrice = Math.max(0.0, round2(remainingPrice - addPrice));
                 }
@@ -3910,6 +3989,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             lYml.set(base + "seller", l.seller.toString());
             lYml.set(base + "seller-name", l.sellerName);
             lYml.set(base + "price", l.price);
+            lYml.set(base + "highest-fee-basis", Math.max(l.price, l.highestFeeBasisPrice));
             lYml.set(base + "created-at", l.createdAtMs);
             lYml.set(base + "item", l.item);
             if (l.isBundle()) {
@@ -4561,6 +4641,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     p.sendMessage(color("&8[&6Flea Market&8] &cYou've reached your listing slot cap (&e" + used + "/" + cap + "&c)!"));
                     return;
                 }
+                String title = holder.customTitle;
+                if (title == null || title.isEmpty()) {
+                    title = detectBundleTitle(items);
+                }
                 double effFeePct = effectiveListingFeePercentForBundle(items);
                 double feePaid = 0.0;
                 if (holder.price > 0.0 && effFeePct > 0.0) {
@@ -4570,13 +4654,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                         return;
                     }
                     if (fee > 0.0) {
-                        economy.withdrawPlayer(p, fee);
+                        EconomyResponse feeResp = economy.withdrawPlayer(p, fee);
+                        if (!feeResp.transactionSuccess()) {
+                            p.sendMessage(color("&8[&6Flea Market&8] &cFee payment failed: " + feeResp.errorMessage));
+                            return;
+                        }
                         feePaid = fee;
+                        recordActivityReport(p.getUniqueId(), p.getName(), "flea", "listing_fee",
+                            "Flea Market", title + " (Bundle)", items.size(), -feePaid, round2(holder.price), feePaid,
+                            "Upfront set listing fee (" + formatPercent(effFeePct) + ")");
                     }
-                }
-                String title = holder.customTitle;
-                if (title == null || title.isEmpty()) {
-                    title = detectBundleTitle(items);
                 }
                 holder.consumed = true;
                 for (int i = 0; i < 9; i++) top.setItem(i, null);
@@ -4923,6 +5010,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         final String sellerName;
         final ItemStack item;
         double price;
+        double highestFeeBasisPrice;
         long createdAtMs;
         final List<ItemStack> bundleItems;
         final String bundleTitle;
@@ -4938,6 +5026,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             this.sellerName = sellerName;
             this.item = item;
             this.price = price;
+            this.highestFeeBasisPrice = price;
             this.createdAtMs = createdAtMs;
             this.bundleItems = bundleItems;
             this.bundleTitle = bundleTitle;
@@ -5151,6 +5240,30 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.MONITOR)
     public void onVendorQuitCleanup(PlayerQuitEvent event) {
         vendorFleaLinks.remove(event.getPlayer().getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPlayerDeath(PlayerDeathEvent event) {
+        UUID uid = event.getEntity().getUniqueId();
+        PendingCustomPrice cp = pendingCustomPrices.remove(uid);
+        if (cp != null && cp.entries != null) {
+            for (ReviewEntry re : cp.entries) {
+                if (re != null && re.item != null && re.item.getType() != Material.AIR) {
+                    event.getDrops().add(re.item);
+                }
+            }
+        }
+        PendingSetPrice sp = pendingSetPrices.remove(uid);
+        if (sp != null && sp.items != null) {
+            for (ItemStack it : sp.items) {
+                if (it != null && it.getType() != Material.AIR) {
+                    event.getDrops().add(it);
+                }
+            }
+        }
+        pendingListingEdits.remove(uid);
+        pendingCustomBuys.remove(uid);
+        pendingSearch.remove(uid);
     }
 
     // -------------------- Package-private helpers for OrdersManager --------------------
