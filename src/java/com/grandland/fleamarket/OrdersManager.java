@@ -50,7 +50,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -68,6 +70,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     private static final int PAGE_SIZE = 45;
     private static final int DELIVER_SLOTS = 36;
     private static final int[] DURATION_DAYS_OPTIONS = {1, 3, 7, 14, 30};
+    private static final long EXTERNAL_NOTIFY_IDLE_MS = 15_000L;
+    private static final long EXTERNAL_NOTIFY_MAX_MS = 60_000L;
 
     private static final List<Material> FEATURED_MATERIALS = Arrays.asList(
         Material.DIAMOND, Material.NETHERITE_INGOT, Material.NETHERITE_SCRAP, Material.EMERALD,
@@ -111,6 +115,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     private final Map<UUID, List<String>> offlineNotices = new HashMap<>();
     private final Map<UUID, List<ItemStack>> orphanPickup = new HashMap<>();
     private final Map<UUID, Long> lastBroadcastMs = new ConcurrentHashMap<>();
+    private final Map<String, PendingDeliveryDigest> pendingDeliveryDigests = new LinkedHashMap<>();
 
     // Pending chat inputs
     private final Map<UUID, PendingChatInput> pendingChat = new ConcurrentHashMap<>();
@@ -145,6 +150,8 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
 
         // Check expired orders every 60 seconds
         Bukkit.getScheduler().runTaskTimer(plugin, this::sweepExpiredOrders, 200L, 1200L);
+        // Flush batched external/Quarry order delivery notifications every 5 seconds
+        Bukkit.getScheduler().runTaskTimer(plugin, () -> flushDeliveryDigests(false), 100L, 100L);
         plugin.getLogger().info("[Orders] Buy Orders enabled (" + orders.size()
             + " active order(s), default markup=+" + formatPlain(defaultMarkupPercent) + "% above /vendor sell"
             + ", vendorHook=" + esguiPreTxHooked + ").");
@@ -340,6 +347,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             }
         }
         pendingChat.clear();
+        flushDeliveryDigests(true);
         saveOrders();
     }
 
@@ -2828,7 +2836,7 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             ItemStack chunk = incoming.clone();
             chunk.setAmount(take);
             List<ItemStack> accepted = Collections.singletonList(chunk);
-            paid = round2(paid + settleDelivery(seller, o, take, accepted));
+            paid = round2(paid + settleDelivery(seller, o, take, accepted, true));
             delivered += take;
             remaining -= take;
         }
@@ -2839,6 +2847,10 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
     }
 
     private double settleDelivery(Player seller, BuyOrder o, int qty, List<ItemStack> accepted) {
+        return settleDelivery(seller, o, qty, accepted, false);
+    }
+
+    private double settleDelivery(Player seller, BuyOrder o, int qty, List<ItemStack> accepted, boolean batchNotify) {
         double gross = round2(Math.min(o.escrow, qty * o.unitPrice));
         double tax = round2(gross * (sellerTaxPercent / 100.0));
         double net = round2(gross - tax);
@@ -2849,6 +2861,28 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         plugin.getEconomyPublic().depositPlayer(seller, net);
         if (plugin.getDemandTrackerPublic() != null) {
             plugin.getDemandTrackerPublic().recordOrderDelivery(o.template, qty, gross);
+        }
+
+        if (batchNotify) {
+            long now = System.currentTimeMillis();
+            String key = o.ownerUuid + ":" + o.id;
+            PendingDeliveryDigest d = pendingDeliveryDigests.get(key);
+            if (d == null) {
+                d = new PendingDeliveryDigest(o.ownerUuid, o.ownerName, o.id, prettyItem(o.template), o.amount, now);
+                pendingDeliveryDigests.put(key, d);
+            }
+            d.qty += qty;
+            d.gross = round2(d.gross + gross);
+            d.latestDelivered = o.delivered;
+            d.orderAmount = o.amount;
+            d.sellers.add(seller.getName());
+            d.lastMs = now;
+            if (o.getRemaining() <= 0) {
+                d.completed = true;
+                pendingDeliveryDigests.remove(key);
+                flushSingleDigest(d);
+            }
+            return net;
         }
 
         boolean reported = plugin.recordActivityReport(
@@ -2879,6 +2913,54 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
         }
         saveOrders();
         return net;
+    }
+
+    private void flushDeliveryDigests(boolean force) {
+        if (pendingDeliveryDigests.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        List<PendingDeliveryDigest> ready = new ArrayList<>();
+        Iterator<Map.Entry<String, PendingDeliveryDigest>> it = pendingDeliveryDigests.entrySet().iterator();
+        while (it.hasNext()) {
+            PendingDeliveryDigest d = it.next().getValue();
+            if (force || (now - d.lastMs >= EXTERNAL_NOTIFY_IDLE_MS) || (now - d.firstMs >= EXTERNAL_NOTIFY_MAX_MS)) {
+                it.remove();
+                ready.add(d);
+            }
+        }
+        for (PendingDeliveryDigest d : ready) {
+            flushSingleDigest(d);
+        }
+    }
+
+    private void flushSingleDigest(PendingDeliveryDigest d) {
+        String sellerLabel = String.join(", ", d.sellers);
+        boolean reported = plugin.recordActivityReport(
+            d.ownerUuid, d.ownerName, "order", "delivery", sellerLabel,
+            d.itemLabel, d.qty, -d.gross, d.gross, 0.0,
+            "Order #" + d.orderId + " (" + d.latestDelivered + "/" + d.orderAmount + " delivered)"
+        );
+        if (d.completed) {
+            plugin.recordActivityReport(
+                d.ownerUuid, d.ownerName, "order", "completed", sellerLabel,
+                d.itemLabel, d.orderAmount, 0.0, 0.0, 0.0,
+                "Order #" + d.orderId + " 100% filled — collect in /order"
+            );
+        }
+        Player onlineOwner = Bukkit.getPlayer(d.ownerUuid);
+        if (onlineOwner != null && onlineOwner.isOnline()) {
+            onlineOwner.sendMessage(color("&8[&aOrders&8] &f" + sellerLabel + " &adelivered &f" + d.qty + "× "
+                + d.itemLabel + " &ato Order #" + d.orderId + " &7(" + d.latestDelivered + "/" + d.orderAmount
+                + ")&a! Collect in &e/order&a."));
+            if (d.completed) {
+                onlineOwner.sendMessage(color("&8[&aOrders&8] &6&lOrder #" + d.orderId + " FILLED! &aCollect all items in &e/order&a."));
+            }
+        } else if (!reported) {
+            addNotice(d.ownerUuid, "&f" + sellerLabel + " &adelivered &f" + d.qty + "× " + d.itemLabel
+                + " &ato Order #" + d.orderId + " &7(" + d.latestDelivered + "/" + d.orderAmount + ")&a! Collect in &e/order&a.");
+            if (d.completed) {
+                addNotice(d.ownerUuid, "&6&lOrder #" + d.orderId + " FILLED! &aCollect all items in &e/order&a.");
+            }
+        }
     }
 
     // -------------------- Small Utilities --------------------
@@ -3072,6 +3154,31 @@ public final class OrdersManager implements Listener, CommandExecutor, TabComple
             int t = 0;
             for (ItemStack it : pendingItems) t += it.getAmount();
             return t;
+        }
+    }
+
+    private static final class PendingDeliveryDigest {
+        final UUID ownerUuid;
+        final String ownerName;
+        final long orderId;
+        final String itemLabel;
+        final Set<String> sellers = new LinkedHashSet<>();
+        int qty;
+        double gross;
+        int latestDelivered;
+        int orderAmount;
+        boolean completed;
+        final long firstMs;
+        long lastMs;
+
+        PendingDeliveryDigest(UUID ownerUuid, String ownerName, long orderId, String itemLabel, int orderAmount, long now) {
+            this.ownerUuid = ownerUuid;
+            this.ownerName = ownerName;
+            this.orderId = orderId;
+            this.itemLabel = itemLabel;
+            this.orderAmount = orderAmount;
+            this.firstMs = now;
+            this.lastMs = now;
         }
     }
 
