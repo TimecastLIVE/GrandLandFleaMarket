@@ -204,6 +204,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     }
                 }
                 revHolder.entries.clear();
+            } else if (top.getHolder() instanceof FleaOrderInterceptHolder intHolder && !intHolder.consumed) {
+                intHolder.consumed = true;
+                for (ReviewEntry entry : intHolder.entries) {
+                    if (entry != null && entry.item != null && entry.item.getType() != Material.AIR) {
+                        returnItemSafely(p, entry.item);
+                    }
+                }
+                intHolder.entries.clear();
             } else if (top.getHolder() instanceof BundleSellHolder bundleHolder && !bundleHolder.consumed) {
                 bundleHolder.consumed = true;
                 for (int i = 0; i < 9; i++) {
@@ -1828,7 +1836,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onGuiDrag(InventoryDragEvent event) {
         Inventory top = event.getView().getTopInventory();
-        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder || top.getHolder() instanceof BuyPickerHolder || top.getHolder() instanceof BundlePreviewHolder) {
+        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder || top.getHolder() instanceof FleaOrderInterceptHolder || top.getHolder() instanceof BuyPickerHolder || top.getHolder() instanceof BundlePreviewHolder) {
             event.setCancelled(true);
             return;
         }
@@ -2376,17 +2384,38 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     }
 
     private void confirmBulkSell(Player p, SellReviewHolder holder) {
+        holder.consumed = true;
+        List<ReviewEntry> batch = new ArrayList<>(holder.entries);
+        holder.entries.clear();
+        confirmBulkSellEntries(p, batch, false);
+    }
+
+    private void confirmBulkSellEntries(Player p, List<ReviewEntry> batch, boolean skipOrderIntercept) {
         if (requireProperty && !hasActiveProperty(p.getUniqueId())) {
+            for (ReviewEntry e : batch) returnItemSafely(p, e.item);
             p.sendMessage(color("&8[&6Flea Market&8] &cYou need an active land claim to list items!"));
             return;
+        }
+        if (!skipOrderIntercept && ordersManager != null) {
+            int totalOrderQty = 0;
+            double totalOrderPay = 0.0;
+            for (ReviewEntry e : batch) {
+                if (e == null || e.item == null || e.item.getType() == Material.AIR) continue;
+                double[] om = ordersManager.previewExternalItem(p, e.item);
+                int q = (int) om[0];
+                if (q > 0) {
+                    totalOrderQty += q;
+                    totalOrderPay = round2(totalOrderPay + om[1]);
+                }
+            }
+            if (totalOrderQty > 0) {
+                openFleaOrderInterceptGui(p, batch, totalOrderQty, totalOrderPay);
+                return;
+            }
         }
         int cap = getMaxSlotsFor(p.getUniqueId());
         int used = countActiveListings(p.getUniqueId());
         int avail = Math.max(0, cap - used);
-
-        holder.consumed = true;
-        List<ReviewEntry> batch = new ArrayList<>(holder.entries);
-        holder.entries.clear();
 
         int listedCount = 0;
         int addedSlots = 0;
@@ -2431,6 +2460,109 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private void openFleaOrderInterceptGui(Player p, List<ReviewEntry> batch, int totalOrderQty, double totalOrderPay) {
+        FleaOrderInterceptHolder holder = new FleaOrderInterceptHolder(batch);
+        Inventory gui = Bukkit.createInventory(holder, 27, color("&b&l\u2605 Open /orders Want Your Items!"));
+        holder.gui = gui;
+
+        ItemStack filler = makeButton(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) gui.setItem(i, filler);
+
+        gui.setItem(11, makeButton(Material.EMERALD_BLOCK,
+            "&a&l\u2714 Sell " + totalOrderQty + "x to Open /orders",
+            Arrays.asList(
+                "&7Instant Payout: &a&l" + formatMoney(totalOrderPay),
+                "&7Seller Fee: &a0% &8(skip /flea listing fee!)",
+                "&7Any leftover items return to Review.",
+                "&eClick to fill matching /orders now!"
+            )));
+
+        gui.setItem(13, makeButton(Material.NETHER_STAR,
+            "&b&lOpen Buy Order Match!",
+            Arrays.asList(
+                "&7Players already want &f" + totalOrderQty + "x &7of your batch!",
+                "&7Instant cash: &a" + formatMoney(totalOrderPay) + " &8(0% seller fee)",
+                "&7Listing on /flea charges &c" + formatPercent(listingFeePercent) + " &7upfront & waits."
+            )));
+
+        gui.setItem(15, makeButton(Material.GOLD_BLOCK,
+            "&e&lList on /flea Anyway",
+            Arrays.asList(
+                "&7Skips open Buy Orders and lists",
+                "&7your batch normally on /flea.",
+                "&eClick to confirm listing on /flea"
+            )));
+
+        gui.setItem(22, makeButton(Material.ARROW, "&7\u2190 Back to Review",
+            Collections.singletonList("&7Adjust prices or edit your batch")));
+
+        p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_BELL, 0.85f, 1.25f);
+        p.openInventory(gui);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onFleaOrderInterceptClick(InventoryClickEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof FleaOrderInterceptHolder holder)) return;
+        event.setCancelled(true);
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (event.getClickedInventory() != top) return;
+
+        int slot = event.getSlot();
+        if (slot == 11 && ordersManager != null) {
+            holder.consumed = true;
+            int filledItems = 0;
+            double filledPay = 0.0;
+            List<ReviewEntry> leftovers = new ArrayList<>();
+            for (ReviewEntry e : holder.entries) {
+                double[] res = ordersManager.deliverExternalItem(p, e.item);
+                int del = (int) res[0];
+                double paid = res[1];
+                if (del > 0) {
+                    filledItems += del;
+                    filledPay = round2(filledPay + paid);
+                }
+                int remQty = e.item.getAmount() - del;
+                if (remQty > 0) {
+                    if (del > 0) {
+                        ItemStack remStack = e.item.clone();
+                        remStack.setAmount(remQty);
+                        leftovers.add(calculateAutoPrice(p, remStack));
+                    } else {
+                        leftovers.add(e);
+                    }
+                }
+            }
+            holder.entries.clear();
+            if (filledItems > 0) {
+                p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.3f);
+                p.sendMessage(color("&8[&bBuy Orders&8] &aFilled &e" + filledItems + "x &aitem(s) for &a&l" + formatMoney(filledPay) + " &7(instant cash, 0% seller fee)!"));
+            } else {
+                p.sendMessage(color("&8[&bBuy Orders&8] &cThose open orders were just filled or cancelled."));
+            }
+            if (!leftovers.isEmpty()) {
+                Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, leftovers));
+            } else {
+                Bukkit.getScheduler().runTask(this, () -> p.closeInventory());
+            }
+            return;
+        }
+        if (slot == 15) {
+            holder.consumed = true;
+            List<ReviewEntry> batch = new ArrayList<>(holder.entries);
+            holder.entries.clear();
+            Bukkit.getScheduler().runTask(this, () -> confirmBulkSellEntries(p, batch, true));
+            return;
+        }
+        if (slot == 22) {
+            holder.consumed = true;
+            List<ReviewEntry> batch = new ArrayList<>(holder.entries);
+            holder.entries.clear();
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+            Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, batch));
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onSellGuiClose(InventoryCloseEvent event) {
         if (!(event.getPlayer() instanceof Player p)) return;
@@ -2439,6 +2571,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             holder.consumed = true;
             returnDropBoxItems(p, top);
         } else if (top.getHolder() instanceof SellReviewHolder holder && !holder.consumed) {
+            holder.consumed = true;
+            for (ReviewEntry e : holder.entries) {
+                if (e != null && e.item != null && e.item.getType() != Material.AIR) {
+                    returnItemSafely(p, e.item);
+                }
+            }
+            holder.entries.clear();
+        } else if (top.getHolder() instanceof FleaOrderInterceptHolder holder && !holder.consumed) {
             holder.consumed = true;
             for (ReviewEntry e : holder.entries) {
                 if (e != null && e.item != null && e.item.getType() != Material.AIR) {
@@ -4147,6 +4287,21 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private static final class FleaOrderInterceptHolder implements InventoryHolder {
+        final List<ReviewEntry> entries;
+        Inventory gui;
+        boolean consumed = false;
+
+        FleaOrderInterceptHolder(List<ReviewEntry> entries) {
+            this.entries = entries;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return gui;
+        }
+    }
+
     private static final class SellReviewHolder implements InventoryHolder {
         final List<ReviewEntry> entries;
         Inventory gui;
@@ -4820,6 +4975,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             || h instanceof BuyPickerHolder
             || h instanceof SellDropHolder
             || h instanceof SellReviewHolder
+            || h instanceof FleaOrderInterceptHolder
             || h instanceof BundleSellHolder
             || h instanceof BundlePreviewHolder;
     }
