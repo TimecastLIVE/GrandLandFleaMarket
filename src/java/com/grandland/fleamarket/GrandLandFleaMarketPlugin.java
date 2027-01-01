@@ -2328,7 +2328,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.sendMessage(color("&8[&bBuy Orders&8] &cThose open orders were just filled or cancelled."));
             }
             if (!leftovers.isEmpty()) {
-                Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, leftovers));
+                Bukkit.getScheduler().runTask(this, () -> confirmBulkSellEntries(p, leftovers, true));
             } else {
                 Bukkit.getScheduler().runTask(this, () -> p.closeInventory());
             }
@@ -2468,14 +2468,26 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         ItemStack filler = makeButton(Material.GRAY_STAINED_GLASS_PANE, " ", Collections.emptyList());
         for (int i = 0; i < 27; i++) gui.setItem(i, filler);
 
+        int totalBatchQty = 0;
+        for (ReviewEntry e : batch) {
+            if (e != null && e.item != null && e.item.getType() != Material.AIR) totalBatchQty += e.item.getAmount();
+        }
+        int leftoverQty = Math.max(0, totalBatchQty - totalOrderQty);
         gui.setItem(11, makeButton(Material.EMERALD_BLOCK,
-            "&a&l\u2714 Sell " + totalOrderQty + "x to Open /orders",
-            Arrays.asList(
-                "&7Instant Payout: &a&l" + formatMoney(totalOrderPay),
-                "&7Seller Fee: &a0% &8(skip /flea listing fee!)",
-                "&7Any leftover items return to Review.",
-                "&eClick to fill matching /orders now!"
-            )));
+            leftoverQty > 0
+                ? "&a&l\u2714 Fill /orders & List Rest"
+                : "&a&l\u2714 Sell " + totalOrderQty + "x to Open /orders",
+            leftoverQty > 0
+                ? Arrays.asList(
+                    "&7Fills &f" + totalOrderQty + "x &7into open /orders: &a&l" + formatMoney(totalOrderPay) + " &8(0% fee!)",
+                    "&7AND immediately lists the remaining &e" + leftoverQty + "x &7onto /flea!",
+                    "&eClick to finish both in 1 click!"
+                )
+                : Arrays.asList(
+                    "&7Instant Payout: &a&l" + formatMoney(totalOrderPay),
+                    "&7Seller Fee: &a0% &8(skip /flea listing fee!)",
+                    "&eClick to fill matching /orders now!"
+                )));
 
         gui.setItem(13, makeButton(Material.NETHER_STAR,
             "&b&lOpen Buy Order Match!",
@@ -2541,7 +2553,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 p.sendMessage(color("&8[&bBuy Orders&8] &cThose open orders were just filled or cancelled."));
             }
             if (!leftovers.isEmpty()) {
-                Bukkit.getScheduler().runTask(this, () -> openSellReviewGui(p, leftovers));
+                Bukkit.getScheduler().runTask(this, () -> confirmBulkSellEntries(p, leftovers, true));
             } else {
                 Bukkit.getScheduler().runTask(this, () -> p.closeInventory());
             }
