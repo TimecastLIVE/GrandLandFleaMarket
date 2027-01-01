@@ -886,7 +886,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             repriceLore.add("&8&m------------------------");
             repriceLore.add("&eLeft-Click: &aAuto-Fix Safe Listings");
             repriceLore.add("&eRight-Click: &bPrint Full Audit in Chat");
-            repriceLore.add("&8(Ignores <5% tiny stock & >20% bait drops!)");
+            repriceLore.add("&8(Ignores <5% tiny stock & >50% extreme drops!)");
             gui.setItem(52, makeButton(Material.GOLD_BLOCK,
                 "&e&l\u21BB Price Audit & Smart Reprice",
                 repriceLore));
@@ -1197,7 +1197,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                             lore.add(color("&e\u26A0 Undercut! &7Real low: &a" + formatMoney(ar.marketUnit) + "/ea"));
                         }
                         case BAIT_SKIP -> {
-                            lore.add(color("&c\u26A0 Bait Alert! &7Drop >20% — review manually!"));
+                            lore.add(color("&c\u26A0 Extreme Drop! &7Drop >50% — review manually!"));
                         }
                         case OVERPRICED -> {
                             long ageDays = (System.currentTimeMillis() - next.createdAtMs) / 86_400_000L;
@@ -3109,14 +3109,14 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             }
         }
 
-        // 3. Undercut vs real supply-share market low (with >20% bait-drop guard)
+        // 3. Undercut vs real supply-share market low (with >50% extreme-drop guard)
         if (lowestOther > 0.0 && curUnit > lowestOther + 0.009) {
             double target = calculateAutoPrice(p, l.item).price;
             if (safeFloorUnit > 0.0) target = Math.max(target, round2(safeFloorUnit * qty));
             if (target > 0.0 && target < l.price - 0.009) {
-                if (target < l.price * 0.80) {
+                if (target < l.price * 0.50) {
                     return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
-                        "Drop >20% vs " + formatMoney(lowestOther) + "/ea (possible bait)");
+                        "Drop >50% vs " + formatMoney(lowestOther) + "/ea (manual review)");
                 }
                 return new AuditResult(AuditStatus.UNDERCUT, target, lowestOther,
                     "Undercut (low " + formatMoney(lowestOther) + "/ea)");
@@ -3140,9 +3140,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         // 5. Stale (unsold >= staleWarnDays)
         if (ageDays >= staleWarnDays) {
             ReviewEntry calc = calculateAutoPrice(p, l.item);
-            if (calc.price > 0.0 && calc.price < l.price * 0.80) {
+            if (calc.price > 0.0 && calc.price < l.price * 0.50) {
                 return new AuditResult(AuditStatus.BAIT_SKIP, calc.price, lowestOther,
-                    "Stale (" + ageDays + "d), suggested drop >20%");
+                    "Stale (" + ageDays + "d), suggested drop >50%");
             }
             return new AuditResult(AuditStatus.STALE, calc.price, lowestOther,
                 "Stale (" + ageDays + "d unsold)");
@@ -3242,7 +3242,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             String preview = String.join(", ", skippedNames.subList(0, Math.min(4, skippedNames.size())))
                 + (skippedNames.size() > 4 ? " (+" + (skippedNames.size() - 4) + " more)" : "");
             p.sendMessage(color("&8[&6Flea Market&8] &e\u26A0 Skipped &f" + skippedNames.size()
-                + " &elisting(s) (>20% drop — possible bait): &f" + preview));
+                + " &elisting(s) (>50% drop — manual review): &f" + preview));
             p.sendMessage(color("&7Right-Click the Gold Block for full audit, or Right-Click an item to edit manually!"));
         }
         openMarketGui(p, st);
