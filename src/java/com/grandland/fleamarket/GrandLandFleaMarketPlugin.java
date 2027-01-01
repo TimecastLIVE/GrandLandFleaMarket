@@ -886,7 +886,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             repriceLore.add("&8&m------------------------");
             repriceLore.add("&eLeft-Click: &aAuto-Fix Safe Listings");
             repriceLore.add("&eRight-Click: &bPrint Full Audit in Chat");
-            repriceLore.add("&8(Ignores <5% tiny stock & >50% extreme drops!)");
+            repriceLore.add("&8(Keeps /sell floor; ignores <5% stock & custom >50% drops)");
             gui.setItem(52, makeButton(Material.GOLD_BLOCK,
                 "&e&l\u21BB Price Audit & Smart Reprice",
                 repriceLore));
@@ -3114,9 +3114,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             double target = calculateAutoPrice(p, l.item).price;
             if (safeFloorUnit > 0.0) target = Math.max(target, round2(safeFloorUnit * qty));
             if (target > 0.0 && target < l.price - 0.009) {
-                if (target < l.price * 0.50) {
+                if (safeFloorUnit <= 0.0 && target < l.price * 0.50) {
                     return new AuditResult(AuditStatus.BAIT_SKIP, target, lowestOther,
-                        "Drop >50% vs " + formatMoney(lowestOther) + "/ea (manual review)");
+                        "Custom item drop >50% vs " + formatMoney(lowestOther) + "/ea (manual review)");
                 }
                 return new AuditResult(AuditStatus.UNDERCUT, target, lowestOther,
                     "Undercut (low " + formatMoney(lowestOther) + "/ea)");
@@ -3140,7 +3140,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         // 5. Stale (unsold >= staleWarnDays)
         if (ageDays >= staleWarnDays) {
             ReviewEntry calc = calculateAutoPrice(p, l.item);
-            if (calc.price > 0.0 && calc.price < l.price * 0.50) {
+            if (safeFloorUnit <= 0.0 && calc.price > 0.0 && calc.price < l.price * 0.50) {
                 return new AuditResult(AuditStatus.BAIT_SKIP, calc.price, lowestOther,
                     "Stale (" + ageDays + "d), suggested drop >50%");
             }
