@@ -40,6 +40,7 @@ import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+import org.bukkit.inventory.meta.FireworkMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.RegisteredServiceProvider;
@@ -2797,6 +2798,16 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             reason = durPct < 100
                 ? formatPercent(shopDiscountPercent) + " below /shop (" + durPct + "% dur)"
                 : formatPercent(shopDiscountPercent) + " below /shop (" + formatMoney(shopBuyUnit) + "/ea)";
+        } else if (stack.getType() == Material.FIREWORK_ROCKET) {
+            // Priority 2c-fw: Crafted Firework Rockets (Flight 1/2/3) -> live Gunpowder + Paper ingredient math!
+            double fwVal = estimateFireworkRocketValue(p, stack);
+            if (fwVal > 0.0) {
+                chosenUnit = fwVal;
+                reason = "Firework Flight " + getFireworkPower(stack) + " (Craft Math)";
+            } else if (shopSellUnit > 0.0) {
+                chosenUnit = shopSellUnit * 2.0;
+                reason = "2x /shop sell (" + formatMoney(shopSellUnit) + "/ea)";
+            }
         } else if (shopSellUnit > 0.0) {
             // Priority 2d: Sell-only /shop item (e.g. Z_EverythingElse: furnaces, signs, etc.)
             int durPct = getDurabilityPercent(stack);
@@ -3346,6 +3357,42 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
 
     // -------------------- Maintenance: Overpriced Auto-Return, Auto-Reprice & 14d Foreclosure --------------------
 
+    private int getFireworkPower(ItemStack stack) {
+        if (stack == null || stack.getType() != Material.FIREWORK_ROCKET) return 1;
+        ItemMeta meta = stack.getItemMeta();
+        if (meta instanceof FireworkMeta fm) {
+            int p = fm.getPower();
+            if (p > 0) return Math.max(1, Math.min(3, p));
+        }
+        return 1;
+    }
+
+    private double estimateFireworkRocketValue(OfflinePlayer p, ItemStack stack) {
+        if (stack == null || stack.getType() != Material.FIREWORK_ROCKET) return -1.0;
+        int power = getFireworkPower(stack);
+        int effects = 0;
+        ItemMeta meta = stack.getItemMeta();
+        if (meta instanceof FireworkMeta fm) {
+            effects = fm.getEffectsSize();
+        }
+        double gpSell = getShopUnitSellPrice(p, new ItemStack(Material.GUNPOWDER));
+        double gpBuy = getShopUnitBuyPrice(p, new ItemStack(Material.GUNPOWDER));
+        double paperSell = Math.max(0.0, getShopUnitSellPrice(p, new ItemStack(Material.PAPER)));
+        double starSell = effects > 0 ? Math.max(0.0, getShopUnitSellPrice(p, new ItemStack(Material.FIREWORK_STAR))) : 0.0;
+        double ingSell = (gpSell > 0.0) ? ((power * gpSell) + paperSell + (effects * starSell)) / 3.0 : -1.0;
+        if (ingSell > 0.0) {
+            double est = ingSell * 2.0;
+            if (gpBuy > 0.0) {
+                double cap = ((power * gpBuy) + Math.max(paperSell * 4.0, 0.12) + (effects * starSell * 2.0)) / 3.0
+                    * (1.0 - (shopDiscountPercent / 100.0));
+                if (cap > 0.0 && est > cap) est = cap;
+            }
+            return round2(Math.max(0.01, est));
+        }
+        double val = getShopUnitSellPrice(p, new ItemStack(Material.FIREWORK_ROCKET));
+        return val > 0.0 ? round2(val * 2.0 * power) : -1.0;
+    }
+
     private double estimateBaselineUnitPrice(OfflinePlayer seller, ItemStack stack) {
         if (stack == null || stack.getType() == Material.AIR) return -1.0;
         int customXp = getCustomXpBottleAmount(stack);
@@ -3362,6 +3409,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             return calculateEnchantedGearValue(seller, stack, shopBuy);
         }
         if (shopBuy > 0.0) return shopBuy * getUnenchantedDurabilityMultiplier(stack);
+        if (stack.getType() == Material.FIREWORK_ROCKET) {
+            double fwVal = estimateFireworkRocketValue(seller, stack);
+            if (fwVal > 0.0) return fwVal;
+        }
         double shopSell = getShopUnitSellPrice(seller, stack);
         if (shopSell > 0.0) return shopSell * 2.0 * getUnenchantedDurabilityMultiplier(stack);
         return estimateExtractionKeyValue(stack);
@@ -3557,6 +3608,9 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
         if (hasAnyEnchantments(stack)) {
             return Math.max(baseRef, calculateEnchantedGearValue(seller, stack, shopBuy));
+        }
+        if (stack.getType() == Material.FIREWORK_ROCKET) {
+            return Math.max(baseRef, estimateFireworkRocketValue(seller, stack));
         }
         return Math.max(baseRef, Math.max(estimateExtractionKeyValue(stack), estimateMountBridleValue(stack)));
     }
