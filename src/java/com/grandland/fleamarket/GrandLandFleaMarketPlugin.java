@@ -921,6 +921,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 + " &8| &7Manual Review: " + (cntBait > 0 ? "&c" + cntBait : "&80"));
             repriceLore.add("&8&m------------------------");
             repriceLore.add("&eLeft-Click: &aAuto-Fix Safe Listings");
+            repriceLore.add("&7  &8(Prompts first if any upward fee applies!)");
             repriceLore.add("&eRight-Click: &bPrint Full Audit in Chat");
             repriceLore.add("&8(Keeps /sell floor; ignores <5% stock & custom >50% drops)");
             gui.setItem(52, makeButton(Material.GOLD_BLOCK,
@@ -1342,7 +1343,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                 if (event.isRightClick()) {
                     printPriceAuditReport(p);
                 } else {
-                    repriceUndercutAndStaleListings(p, st);
+                    handleSmartRepriceClick(p, st);
                 }
             } else if (!st.itemFilterSig.isEmpty()) {
                 st.itemFilterSig = "";
@@ -1845,7 +1846,7 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onGuiDrag(InventoryDragEvent event) {
         Inventory top = event.getView().getTopInventory();
-        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder || top.getHolder() instanceof FleaOrderInterceptHolder || top.getHolder() instanceof BuyPickerHolder || top.getHolder() instanceof BundlePreviewHolder) {
+        if (top.getHolder() instanceof FleaHolder || top.getHolder() instanceof SellReviewHolder || top.getHolder() instanceof FleaOrderInterceptHolder || top.getHolder() instanceof BuyPickerHolder || top.getHolder() instanceof BundlePreviewHolder || top.getHolder() instanceof RepriceConfirmHolder) {
             event.setCancelled(true);
             return;
         }
@@ -3560,15 +3561,152 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         return Math.max(baseRef, Math.max(estimateExtractionKeyValue(stack), estimateMountBridleValue(stack)));
     }
 
-    private void repriceUndercutAndStaleListings(Player p, GuiState st) {
+    private static final class RepricePreview {
+        int downCount;
+        int upCount;
+        double upwardFeeTotal;
+        final List<String> feeBreakdown = new ArrayList<>();
+    }
+
+    private RepricePreview computeRepricePreview(Player p) {
+        RepricePreview prev = new RepricePreview();
+        Map<String, AuditResult> auditCache = new HashMap<>();
+        for (Listing l : listings.values()) {
+            if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
+            String aKey = itemSignature(l.item) + ":" + round2(l.price / Math.max(1, l.item.getAmount()));
+            AuditResult ar = auditCache.computeIfAbsent(aKey, k -> auditListing(p, l));
+            if (ar.status == AuditStatus.OK || ar.status == AuditStatus.BAIT_SKIP) continue;
+            if (ar.suggestedTotal >= minPrice && ar.suggestedTotal <= maxPrice
+                    && Math.abs(ar.suggestedTotal - l.price) >= 0.01) {
+                double newPrice = round2(ar.suggestedTotal);
+                if (newPrice > l.price) {
+                    prev.upCount++;
+                    double basis = Math.max(l.price, l.highestFeeBasisPrice);
+                    if (newPrice > basis + 0.005) {
+                        double effFeePct = effectiveListingFeePercent(l.item);
+                        if (effFeePct > 0.0) {
+                            double diffFee = round2((newPrice - basis) * (effFeePct / 100.0));
+                            if (diffFee > 0.0) {
+                                prev.upwardFeeTotal = round2(prev.upwardFeeTotal + diffFee);
+                                if (prev.feeBreakdown.size() < 6) {
+                                    prev.feeBreakdown.add("&8• &f" + l.item.getAmount() + "x " + friendlyItemName(l.item)
+                                        + "&7: " + formatMoney(l.price) + " \u2192 &a" + formatMoney(newPrice)
+                                        + " &8(&c-" + formatMoney(diffFee) + "&8)");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    prev.downCount++;
+                }
+            }
+        }
+        return prev;
+    }
+
+    private void handleSmartRepriceClick(Player p, GuiState st) {
+        RepricePreview prev = computeRepricePreview(p);
+        if (prev.upwardFeeTotal > 0.0) {
+            openRepriceConfirmGui(p, st, prev);
+            return;
+        }
+        repriceUndercutAndStaleListings(p, st, true);
+    }
+
+    private void openRepriceConfirmGui(Player p, GuiState returnState, RepricePreview prev) {
+        RepriceConfirmHolder holder = new RepriceConfirmHolder(returnState);
+        Inventory gui = Bukkit.createInventory(holder, 27, color("&8Confirm Reprice &7(Fee: &c-" + formatMoney(prev.upwardFeeTotal) + "&7)"));
+        holder.gui = gui;
+
+        ItemStack glass = makeButton(Material.GRAY_STAINED_GLASS_PANE, "&8 ", Collections.emptyList());
+        for (int i = 0; i < 27; i++) gui.setItem(i, glass);
+
+        List<String> allLore = new ArrayList<>();
+        allLore.add("&7Lower / Match Undercut: &e" + prev.downCount + " listing(s) &a(FREE)");
+        allLore.add("&7Bump Up Underpriced \u25B2: &a" + prev.upCount + " listing(s)");
+        allLore.add("&7Upward Incremental Fee: &c-" + formatMoney(prev.upwardFeeTotal));
+        if (!prev.feeBreakdown.isEmpty()) {
+            allLore.add("&8&m------------------------");
+            allLore.addAll(prev.feeBreakdown);
+            if (prev.upCount > prev.feeBreakdown.size()) {
+                allLore.add("&8  ...and " + (prev.upCount - prev.feeBreakdown.size()) + " more");
+            }
+        }
+        allLore.add("&8&m------------------------");
+        allLore.add("&aClick to reprice ALL & pay -" + formatMoney(prev.upwardFeeTotal));
+        gui.setItem(11, makeButton(Material.LIME_WOOL,
+            "&a&lReprice All &8(&c-" + formatMoney(prev.upwardFeeTotal) + " Fee&8)",
+            allLore));
+
+        double bal = economy != null ? economy.getBalance(p) : 0.0;
+        gui.setItem(13, makeButton(Material.GOLD_BLOCK,
+            "&6&lWhy Is There an Upward Fee?",
+            Arrays.asList(
+                "&7Lowering prices is always &a100% FREE&7.",
+                "&7Raising a listing above its previous",
+                "&7paid price charges &e" + formatMoneyPct(listingFeePercent) + " &7only on",
+                "&7the added price difference.",
+                "&8&m------------------------",
+                "&7Your Balance: &e" + formatMoney(bal),
+                "&7Total Upward Fee: &c-" + formatMoney(prev.upwardFeeTotal)
+            )));
+
+        List<String> downLore = new ArrayList<>();
+        downLore.add("&7Lower / Match Undercut: &e" + prev.downCount + " listing(s) &a(FREE)");
+        downLore.add("&7Skips all &a" + prev.upCount + " &7upward bump(s)");
+        downLore.add("&7Cost to you: &a&l" + formatMoney(0.0));
+        downLore.add("&8&m------------------------");
+        downLore.add(prev.downCount > 0
+            ? "&bClick to ONLY lower items for FREE!"
+            : "&8(No downward changes needed right now)");
+        gui.setItem(15, makeButton(Material.LIGHT_BLUE_WOOL,
+            "&b&lDownward Only &8(&aFREE — " + formatMoney(0.0) + "&8)",
+            downLore));
+
+        gui.setItem(22, makeButton(Material.ARROW,
+            "&e\u2190 Cancel & Back to My Listings",
+            Collections.singletonList("&7Return without changing any prices")));
+
+        p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.2f);
+        p.openInventory(gui);
+    }
+
+    private String formatMoneyPct(double pct) {
+        return (pct == Math.floor(pct)) ? ((int) pct) + "%" : String.format(Locale.US, "%.1f%%", pct);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onRepriceConfirmClick(InventoryClickEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof RepriceConfirmHolder holder)) return;
+        event.setCancelled(true);
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (isUiButton(p.getItemOnCursor())) p.setItemOnCursor(null);
+        if (event.getClickedInventory() != top) return;
+
+        int slot = event.getSlot();
+        if (slot == 11) {
+            repriceUndercutAndStaleListings(p, holder.returnState, true);
+        } else if (slot == 15) {
+            repriceUndercutAndStaleListings(p, holder.returnState, false);
+        } else if (slot == 22) {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
+            openMarketGui(p, holder.returnState);
+        }
+    }
+
+    private void repriceUndercutAndStaleListings(Player p, GuiState st, boolean allowUpward) {
         int downCount = 0;
         int upCount = 0;
+        int skippedUpCount = 0;
         double totalRepriceFee = 0.0;
         List<String> skippedNames = new ArrayList<>();
+        Map<String, AuditResult> auditCache = new HashMap<>();
         long now = System.currentTimeMillis();
         for (Listing l : listings.values()) {
             if (!l.seller.equals(p.getUniqueId()) || l.isBundle()) continue;
-            AuditResult ar = auditListing(p, l);
+            String aKey = itemSignature(l.item) + ":" + round2(l.price / Math.max(1, l.item.getAmount()));
+            AuditResult ar = auditCache.computeIfAbsent(aKey, k -> auditListing(p, l));
             if (ar.status == AuditStatus.OK) continue;
             if (ar.status == AuditStatus.BAIT_SKIP) {
                 skippedNames.add(l.item.getAmount() + "x " + friendlyItemName(l.item));
@@ -3577,6 +3715,10 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             if (ar.suggestedTotal >= minPrice && ar.suggestedTotal <= maxPrice
                     && Math.abs(ar.suggestedTotal - l.price) >= 0.01) {
                 double newPrice = round2(ar.suggestedTotal);
+                if (newPrice > l.price && !allowUpward) {
+                    skippedUpCount++;
+                    continue;
+                }
                 double basis = Math.max(l.price, l.highestFeeBasisPrice);
                 if (newPrice > basis + 0.005) {
                     double effFeePct = effectiveListingFeePercent(l.item);
@@ -3609,9 +3751,13 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
                     "Incremental listing fee on upward reprice");
             }
             p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
-            String feeNote = totalRepriceFee > 0.0 ? " &7(Upward Fee: &c-" + formatMoney(totalRepriceFee) + "&7)" : "";
+            String feeNote = totalRepriceFee > 0.0 ? " &7(Upward Fee: &c-" + formatMoney(totalRepriceFee) + "&7)" : " &7(&aFREE&7)";
+            String skippedUpNote = skippedUpCount > 0 ? " &8(&7skipped " + skippedUpCount + " upward&8)" : "";
             p.sendMessage(color("&8[&6Flea Market&8] &aUpdated &e" + totalChanged + " &alisting(s) &8("
-                + downCount + " matched/lowered, &a" + upCount + " bumped up \u25B2&8)" + feeNote + "!"));
+                + downCount + " matched/lowered" + (upCount > 0 ? ", &a" + upCount + " bumped up \u25B2" : "") + "&8)" + feeNote + skippedUpNote + "!"));
+        } else if (skippedUpCount > 0) {
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
+            p.sendMessage(color("&8[&6Flea Market&8] &7No undercut/stale listings needed lowering &8(skipped " + skippedUpCount + " upward bump(s) — &a" + formatMoney(0.0) + " charged&8)."));
         } else if (skippedNames.isEmpty()) {
             p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.0f);
             p.sendMessage(color("&8[&6Flea Market&8] &7All of your listings are already competitively priced!"));
@@ -4988,6 +5134,20 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
         }
     }
 
+    private static final class RepriceConfirmHolder implements InventoryHolder {
+        final GuiState returnState;
+        Inventory gui;
+
+        RepriceConfirmHolder(GuiState returnState) {
+            this.returnState = returnState;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return gui;
+        }
+    }
+
     private static final class BundlePreviewHolder implements InventoryHolder {
         final long listingId;
         final GuiState returnState;
@@ -5086,7 +5246,8 @@ public final class GrandLandFleaMarketPlugin extends JavaPlugin implements Liste
             || h instanceof SellReviewHolder
             || h instanceof FleaOrderInterceptHolder
             || h instanceof BundleSellHolder
-            || h instanceof BundlePreviewHolder;
+            || h instanceof BundlePreviewHolder
+            || h instanceof RepriceConfirmHolder;
     }
 
     private boolean isLikelyVendorGui(Inventory top) {
